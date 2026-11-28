@@ -77,7 +77,11 @@ private func i8xXIdentifier(for format: Int32) -> UInt32? {
   case Int32(CCV_NNC_QX_8I_ROWWISE_TMCQ_N32):
     return 0x8a1ec8 | modifier
   default:
-    return nil
+    // Static- and variable-rate FTQ follow 0x8a1eaa + ccv format too: their blocks (32 ... 95, 96 ... 159) are
+    // 0x8a1eca ... 0x8a1f09 and 0x8a1f0a ... 0x8a1f49, of which the open codes N16 ... N88 decode
+    // (ccv_nnc_8i_rowwise_x_is_ftq_any; FTQ_N30 is 0x8a1ed5). They never take Hadamard rows.
+    guard modifier == 0, ccv_nnc_8i_rowwise_x_is_ftq_any(format) != 0 else { return nil }
+    return 0x8a1eaa + UInt32(format)
   }
 }
 
@@ -128,19 +132,24 @@ private func i8xXFormat(from identifier: UInt32) -> Int32? {
   case 0x8a1ec8:
     return Int32(CCV_NNC_QX_8I_ROWWISE_TMCQ_N32) | modifier
   default:
-    return nil
+    let codec = identifier & 0x0fff_ffff & ~i8xHadamard256Identifier
+    guard modifier == 0, codec >= 0x8a1eaa, codec - 0x8a1eaa <= UInt32(CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)
+    else { return nil }
+    let format = Int32(codec - 0x8a1eaa)
+    return ccv_nnc_8i_rowwise_x_is_ftq_any(format) != 0 ? format : nil
   }
 }
 
 // The ccv format of an i8x identifier that may name a codebook (bits 25 - 27), for data that starts at prefix
 // (prefixSize bytes of it readable). The built-in table: the codec. An inline codebook: the codec with ccv's inline
-// codebook bits for the entry count P in the serialized header (TMCQ only, never with Hadamard). nil for an unknown
+// codebook bits for the entry count P in the serialized header (TMCQ and FTQ only, never with Hadamard). nil for an unknown
 // codec, a file-level codebook id or a bad header. Use i8xXInlineCodebookIsValid on the data before decoding it.
 private func i8xXFormat(from identifier: UInt32, prefix: UnsafeRawPointer?, prefixSize: Int) -> Int32? {
   let codebook = identifier & i8xCodebookIdentifierMask
   guard let format = i8xXFormat(from: identifier & ~i8xCodebookIdentifierMask) else { return nil }
   guard codebook != 0 else { return format }
-  guard codebook == i8xInlineCodebookIdentifier, ccv_nnc_8i_rowwise_x_is_tmcq(format) != 0,
+  guard codebook == i8xInlineCodebookIdentifier,
+    ccv_nnc_8i_rowwise_x_is_tmcq(format) != 0 || ccv_nnc_8i_rowwise_x_is_ftq_any(format) != 0,
     (format & Int32(CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)) == 0, let prefix = prefix,
     prefixSize >= Int(CCV_NNC_CODEBOOK_HEADER_SIZE)
   else { return nil }
@@ -151,11 +160,37 @@ private func i8xXFormat(from identifier: UInt32, prefix: UnsafeRawPointer?, pref
 
 // Whether data (host memory, dataSize bytes) starts with a valid inline codebook when format names one: magic, entry
 // count, crc32, zero padding and values, as ccv checks them (ccv_nnc_codebook_resolve_inline). True without one.
+// An FTQ / FTQ-VR blob after the table names the table's structure in its header (table bits 16 - 17: 0 plain, 1
+// quadrant fold): the table is checked and registered with that structure, as ccv's loader and Metal resolve it
+// (ccv_nnc_8i_rowwise_x_resolve_inline), so one table takes one slot.
 private func i8xXInlineCodebookIsValid(_ data: UnsafeRawPointer?, _ dataSize: Int, format: Int32) -> Bool {
   let prefixSize = Int(ccv_nnc_8i_rowwise_x_inline_codebook_size(format))
   guard prefixSize > 0 else { return true }
   guard let data = data, dataSize >= prefixSize else { return false }
-  return ccv_nnc_codebook_resolve_inline(data, format) >= 0
+  guard ccv_nnc_8i_rowwise_x_is_ftq_any(format) != 0 else {
+    return ccv_nnc_codebook_resolve_inline(data, format) >= 0
+  }
+  guard dataSize >= prefixSize + 32 else { return false }
+  let head = data + prefixSize
+  let magic: [UInt8] = Array(
+    (ccv_nnc_8i_rowwise_x_is_ftq_vr(format) != 0 ? "CCVFTQVR" : "CCVFTQSR").utf8)
+  guard (0..<8).allSatisfy({ head.load(fromByteOffset: $0, as: UInt8.self) == magic[$0] }) else {
+    return false
+  }
+  let structure = (UInt32(littleEndian: head.loadUnaligned(fromByteOffset: 24, as: UInt32.self)) >> 16) & 3
+  guard structure <= 1 else { return false }
+  return ccv_nnc_codebook_resolve_inline_with_flags(
+    data, format, structure == 1 ? Int32(CCV_NNC_CODEBOOK_FOLD) : 0) >= 0
+}
+
+// Whether a packed tensor of format in the requested datatype can take the bytes stored with dataType as they are:
+// the same type, or for static-rate FTQ an FP16 or FP32 base either way (the blob, FP16 row scales included, is the
+// same for both; ccv_nnc_tensor_8i_rowwise_x).
+private func i8xXPackedDataTypeMatches(format: Int32, stored dataType: Int32, requested: Int32) -> Bool {
+  guard dataType != requested else { return true }
+  let floats = [Int32(CCV_16F), Int32(CCV_32F)]
+  return ccv_nnc_8i_rowwise_x_is_ftq(format) != 0 && floats.contains(dataType)
+    && floats.contains(requested)
 }
 
 // i8xXFormat(from:prefix:prefixSize:) for data in the external store at offset (length bytes), with the inline
@@ -166,8 +201,8 @@ private func i8xXExternalFormat(
   guard (identifier & i8xCodebookIdentifierMask) != 0 else {
     return i8xXFormat(from: identifier)
   }
-  // The largest prefix: 128 bytes and a 2048-pair table.
-  let prefixLength = min(length, 128 + 4096)
+  // The largest prefix: 128 bytes and a 2048-pair table, then the 32-byte FTQ header after it.
+  let prefixLength = min(length, 128 + 4096 + 32)
   guard let prefix = store.loadBytes(offset: offset, length: prefixLength),
     let format = i8xXFormat(from: identifier, prefix: prefix, prefixSize: prefixLength),
     i8xXInlineCodebookIsValid(prefix, prefixLength, format: format)
@@ -2650,7 +2685,11 @@ private let i8xXDecodeJit:
         | Int32(CCV_NNC_QX_8I_ROWWISE_CODEBOOK_INLINE_MASK)
       guard (reserved & codebookMask) == (format & codebookMask) else { return 0 }
       // ... and the stored row-scale type, which the bytes are laid out in.
-      guard (tensorOut!.pointee!.pointee.info.datatype & 0xFF) << 12 == dataType else { return 0 }
+      guard
+        i8xXPackedDataTypeMatches(
+          format: format, stored: dataType,
+          requested: (tensorOut!.pointee!.pointee.info.datatype & 0xFF) << 12)
+      else { return 0 }
       guard dataSize > 0, let decoded = decoded, decodedSize[0] >= dataSize else {
         return 0
       }
@@ -2667,9 +2706,9 @@ private let i8xXDecodeJit:
     numberOfElements *= Int(dimensions[i])
   }
   // A packed tensor keeps the stored row-scale type: decode when the caller asks for
-  // another one.
+  // another one (static-rate FTQ takes either float base, i8xXPackedDataTypeMatches).
   guard TensorShape(dims: params.dim).reduce(1, *) == numberOfElements,
-    dataType == params.datatype
+    i8xXPackedDataTypeMatches(format: format, stored: dataType, requested: params.datatype)
   else {
     return i8xXDecode(
       data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
@@ -5493,7 +5532,8 @@ private let uDecodeJit:
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
-      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8:
+      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
+      0x8a1eca...0x8a1f49:
       return i8xXDecodeJit(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6099,9 +6139,9 @@ private func i8xXDecodeJitWithExternalEagerFile(
       numberOfElements *= Int(dimensions[i])
     }
     // A packed tensor keeps the stored row-scale type: decode when the caller asks for
-    // another one.
+    // another one (static-rate FTQ takes either float base, i8xXPackedDataTypeMatches).
     guard TensorShape(dims: params.dim).reduce(1, *) == numberOfElements,
-      dataType == params.datatype
+      i8xXPackedDataTypeMatches(format: format, stored: dataType, requested: params.datatype)
     else {
       let mappedData = store.loadBytes(offset: offset, length: length)
       return i8xXDecodeJit(
@@ -6199,7 +6239,8 @@ private func uDecodeJitWithExternalStoreFile(
         tensorOut, decoded, decodedSize, memoryMapFlags)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
-      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8:
+      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
+      0x8a1eca...0x8a1f49:
       return i8xXDecodeJitWithExternalEagerFile(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize, memoryMapFlags)
@@ -6592,9 +6633,9 @@ private let i8xXDecodeJitWithExternalEagerMmap:
       numberOfElements *= Int(dimensions[i])
     }
     // A packed tensor keeps the stored row-scale type: decode when the caller asks for
-    // another one.
+    // another one (static-rate FTQ takes either float base, i8xXPackedDataTypeMatches).
     guard TensorShape(dims: params.dim).reduce(1, *) == numberOfElements,
-      dataType == params.datatype
+      i8xXPackedDataTypeMatches(format: format, stored: dataType, requested: params.datatype)
     else {
       let mappedData = store.loadBytes(offset: offset, length: length)
       return i8xXDecodeJit(
@@ -6695,7 +6736,8 @@ private let uDecodeJitWithExternalStoreMmap:
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
-      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8:
+      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
+      0x8a1eca...0x8a1f49:
       return i8xXDecodeJitWithExternalEagerMmap(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -7066,9 +7108,9 @@ private let i8xXDecodeJitWithExternalOnDemand:
       numberOfElements *= Int(dimensions[i])
     }
     // A packed tensor keeps the stored row-scale type: decode when the caller asks for
-    // another one.
+    // another one (static-rate FTQ takes either float base, i8xXPackedDataTypeMatches).
     guard TensorShape(dims: params.dim).reduce(1, *) == numberOfElements,
-      dataType == params.datatype
+      i8xXPackedDataTypeMatches(format: format, stored: dataType, requested: params.datatype)
     else {
       let mappedData = store.loadBytes(offset: offset, length: length)
       return i8xXDecodeJit(
@@ -7168,7 +7210,8 @@ private let uDecodeJitWithExternalOnDemand:
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
-      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8:
+      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
+      0x8a1eca...0x8a1f49:
       return i8xXDecodeJitWithExternalOnDemand(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -7384,7 +7427,8 @@ private let uDecodeWithExternalOnDemand:
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
-      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8:
+      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
+      0x8a1eca...0x8a1f49:
       return i8xXDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -7448,7 +7492,8 @@ private let uDecodeWithExternalStore:
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
-      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8:
+      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
+      0x8a1eca...0x8a1f49:
       return i8xXDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -7507,7 +7552,8 @@ private let uDecode:
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
-      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8:
+      0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
+      0x8a1eca...0x8a1f49:
       return i8xXDecode(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -8534,6 +8580,11 @@ extension DynamicGraph {
           detected = .i8x(.tmcqn30)
         case 0x8a1ec8:
           detected = .i8x(.tmcqn32)
+        case 0x8a1eca...0x8a1f49:
+          // Static- and variable-rate FTQ: read only, through the generic row-wise-x codec.
+          detected =
+            i8xXFormat(from: UInt32(identifier & 0x0fff_ffff) & ~i8xCodebookIdentifierMask) != nil
+            ? .i8x : []
         default:
           detected = []
         }
