@@ -79,8 +79,11 @@ private func i8xXIdentifier(for format: Int32) -> UInt32? {
   default:
     // Static- and variable-rate FTQ follow 0x8a1eaa + ccv format too: their blocks (32 ... 95, 96 ... 159) are
     // 0x8a1eca ... 0x8a1f09 and 0x8a1f0a ... 0x8a1f49, of which the open codes N16 ... N88 decode
-    // (ccv_nnc_8i_rowwise_x_is_ftq_any; FTQ_N30 is 0x8a1ed5). They never take Hadamard rows.
-    guard modifier == 0, ccv_nnc_8i_rowwise_x_is_ftq_any(format) != 0 else { return nil }
+    // (ccv_nnc_8i_rowwise_x_is_ftq_any; FTQ_N30 is 0x8a1ed5). They never take Hadamard rows, and the identifier has no
+    // room for a state window (format bits 26 - 27), so only the 16-bit window is written.
+    guard modifier == 0, ccv_nnc_8i_rowwise_x_is_ftq_any(format) != 0,
+      (format & ~Int32(CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)) == 0
+    else { return nil }
     return 0x8a1eaa + UInt32(format)
   }
 }
@@ -159,28 +162,13 @@ private func i8xXFormat(from identifier: UInt32, prefix: UnsafeRawPointer?, pref
 }
 
 // Whether data (host memory, dataSize bytes) starts with a valid inline codebook when format names one: magic, entry
-// count, crc32, zero padding and values, as ccv checks them (ccv_nnc_codebook_resolve_inline). True without one.
-// An FTQ / FTQ-VR blob after the table names the table's structure in its header (table bits 16 - 17: 0 plain, 1
-// quadrant fold): the table is checked and registered with that structure, as ccv's loader and Metal resolve it
-// (ccv_nnc_8i_rowwise_x_resolve_inline), so one table takes one slot.
+// count, crc32, flags word (plain or quadrant fold), zero padding and values, as ccv checks and registers them
+// (ccv_nnc_codebook_resolve_inline), so one table takes one slot. True without one.
 private func i8xXInlineCodebookIsValid(_ data: UnsafeRawPointer?, _ dataSize: Int, format: Int32) -> Bool {
   let prefixSize = Int(ccv_nnc_8i_rowwise_x_inline_codebook_size(format))
   guard prefixSize > 0 else { return true }
   guard let data = data, dataSize >= prefixSize else { return false }
-  guard ccv_nnc_8i_rowwise_x_is_ftq_any(format) != 0 else {
-    return ccv_nnc_codebook_resolve_inline(data, format) >= 0
-  }
-  guard dataSize >= prefixSize + 32 else { return false }
-  let head = data + prefixSize
-  let magic: [UInt8] = Array(
-    (ccv_nnc_8i_rowwise_x_is_ftq_vr(format) != 0 ? "CCVFTQVR" : "CCVFTQSR").utf8)
-  guard (0..<8).allSatisfy({ head.load(fromByteOffset: $0, as: UInt8.self) == magic[$0] }) else {
-    return false
-  }
-  let structure = (UInt32(littleEndian: head.loadUnaligned(fromByteOffset: 24, as: UInt32.self)) >> 16) & 3
-  guard structure <= 1 else { return false }
-  return ccv_nnc_codebook_resolve_inline_with_flags(
-    data, format, structure == 1 ? Int32(CCV_NNC_CODEBOOK_FOLD) : 0) >= 0
+  return ccv_nnc_codebook_resolve_inline(data, format) >= 0
 }
 
 // Whether a packed tensor of format in the requested datatype can take the bytes stored with dataType as they are:
@@ -201,8 +189,8 @@ private func i8xXExternalFormat(
   guard (identifier & i8xCodebookIdentifierMask) != 0 else {
     return i8xXFormat(from: identifier)
   }
-  // The largest prefix: 128 bytes and a 2048-pair table, then the 32-byte FTQ header after it.
-  let prefixLength = min(length, 128 + 4096 + 32)
+  // The largest prefix: 128 bytes and a 2048-pair table.
+  let prefixLength = min(length, 128 + 4096)
   guard let prefix = store.loadBytes(offset: offset, length: prefixLength),
     let format = i8xXFormat(from: identifier, prefix: prefix, prefixSize: prefixLength),
     i8xXInlineCodebookIsValid(prefix, prefixLength, format: format)
@@ -2675,8 +2663,17 @@ private let i8xXDecodeJit:
     dimensionCount > 0
   else { return 0 }
   // The packed bytes go to the tensor as they are: check an inline codebook here, on the host, since a backend may
-  // not read it on the host again (CUDA).
+  // not read it on the host again (CUDA), and FTQ / FTQ-VR weights as a checkpoint load checks them.
   guard i8xXInlineCodebookIsValid(data, dataSize, format: format) else { return 0 }
+  if ccv_nnc_8i_rowwise_x_is_ftq_any(format) != 0 {
+    let rowLength = Int(dimensions[Int(dimensionCount) - 1])
+    var count = 1
+    for i in 0..<Int(dimensionCount) { count *= Int(dimensions[i]) }
+    guard rowLength > 0, count % rowLength == 0,
+      ccv_nnc_8i_rowwise_x_ftq_data_is_valid(
+        data, dataSize, format, dataType, count / rowLength, rowLength) != 0
+    else { return 0 }
+  }
   guard tensorOut!.pointee == nil else {
     guard (tensorOut!.pointee!.pointee.info.datatype & 0xFF000) != Int32(CCV_QX) else {
       // An existing packed tensor must name the same codebook, which sets its size.

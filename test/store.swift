@@ -1500,9 +1500,9 @@ final class StoreTests: XCTestCase {
   }
 
   // A static-rate FTQ weight (identifier 0x8a1eaa + ccv format) with its pair codebook inline: the serialized table,
-  // zeros up to 128 + 2 P bytes, then the CCVFTQSR blob, whose header names the table (id, log2 P, plain or folded)
-  // and its crc32. It decodes as ccv decodes it, reads packed through every external mode, and a bad table, structure
-  // or header is not taken as FTQ weights.
+  // its flags word (plain or quadrant fold) and zeros up to 128 + 2 P bytes, then the payload (code, padding, FP16 row
+  // scales). It decodes as ccv decodes it, reads packed through every external mode, and a bad table, flags word or
+  // scale is not taken as FTQ weights.
   func testFTQInlineCodebook() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1528,7 +1528,6 @@ final class StoreTests: XCTestCase {
       let slot = ccv_nnc_codebook_register_with_flags(
         pairs, entries, folded ? Int32(CCV_NNC_CODEBOOK_FOLD) : 0)
       XCTAssertGreaterThan(slot, 0)
-      let crc = ccv_nnc_codebook_crc32(pairs, pairs.count)
       let format = ccv_nnc_8i_rowwise_x_with_inline_codebook(codecFormat, entries)
       let prefixSize = Int(ccv_nnc_8i_rowwise_x_inline_codebook_size(format))
       XCTAssertEqual(prefixSize, 128 + 2 * Int(entries))
@@ -1538,27 +1537,17 @@ final class StoreTests: XCTestCase {
       let schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(codecFormat, UInt64(rows), UInt64(columns))
       var bytes = [UInt8](repeating: 0, count: prefixSize + payloadSize)
       bytes.withUnsafeMutableBytes { buffer in
-        XCTAssertEqual(
-          ccv_nnc_codebook_serialize(slot, buffer.baseAddress, prefixSize), 16 + 2 * Int(entries))
+        XCTAssertEqual(ccv_nnc_codebook_serialize_inline(slot, buffer.baseAddress, prefixSize), prefixSize)
         let blob = buffer.baseAddress! + prefixSize
-        for (i, c) in "CCVFTQSR".utf8.enumerated() { blob.storeBytes(of: c, toByteOffset: i, as: UInt8.self) }
-        // rows, cols, high_bits, drop_count, table (id 1, log2 P, structure), table crc32.
-        let header: [UInt32] = [
-          UInt32(rows), UInt32(columns), schedule.high_bits, UInt32(schedule.drop_count),
-          1 | (9 << 8) | ((folded ? 1 : 0) << 16), crc,
-        ]
-        for (i, word) in header.enumerated() {
-          blob.storeBytes(of: word.littleEndian, toByteOffset: 8 + 4 * i, as: UInt32.self)
-        }
         let codeBytes = Int((schedule.code_bits + 7) / 8)
         for i in 0..<codeBytes {
           state = state &* 1_664_525 &+ 1_013_904_223
-          blob.storeBytes(of: UInt8(state >> 24), toByteOffset: 32 + i, as: UInt8.self)
+          blob.storeBytes(of: UInt8(state >> 24), toByteOffset: i, as: UInt8.self)
         }
         if schedule.code_bits % 8 != 0 {
-          let last = blob.load(fromByteOffset: 32 + codeBytes - 1, as: UInt8.self)
+          let last = blob.load(fromByteOffset: codeBytes - 1, as: UInt8.self)
           blob.storeBytes(
-            of: last & UInt8((1 << (schedule.code_bits % 8)) - 1), toByteOffset: 32 + codeBytes - 1,
+            of: last & UInt8((1 << (schedule.code_bits % 8)) - 1), toByteOffset: codeBytes - 1,
             as: UInt8.self)
         }
         for r in 0..<rows {
@@ -1605,21 +1594,23 @@ final class StoreTests: XCTestCase {
       }
       let name = folded ? "folded" : "plain"
       let inlineIdentifier = identifier | 0x0E00_0000
-      // A bad crc32, table value, padding byte, blob magic or structure is not taken as FTQ weights, nor is a
-      // file-level codebook id. (A row no decoder takes reads as raw bytes of its datatype, as for any codec.)
+      // A bad crc32, table value, prefix padding byte, unknown flags bit or negative row scale is not taken as FTQ
+      // weights, nor is a file-level codebook id. (A row no decoder takes reads as raw bytes of its datatype, as for any
+      // codec.)
+      let flagsOffset = 16 + 2 * Int(entries)
       var corruptions: [([UInt8], UInt32)] = []
-      for corrupt in [12, 16 + 9, 16 + 2 * Int(entries) + 3, prefixSize + 2] {
+      for corrupt in [12, 16 + 9, flagsOffset + 8, prefixSize + Int(schedule.scale_offset) + 1] {
         var bad = bytes
-        bad[corrupt] ^= 1
+        bad[corrupt] ^= corrupt == prefixSize + Int(schedule.scale_offset) + 1 ? 0x80 : 1
         corruptions.append((bad, inlineIdentifier))
       }
-      var badStructure = bytes
-      badStructure[prefixSize + 26] = 2
-      corruptions.append((badStructure, inlineIdentifier))
+      var badFlags = bytes
+      badFlags[flagsOffset] |= 2
+      corruptions.append((badFlags, inlineIdentifier))
       if !folded {
-        // A folded structure needs non-negative base pairs.
+        // A folded table needs non-negative base pairs.
         var foldNamed = bytes
-        foldNamed[prefixSize + 26] = 1
+        foldNamed[flagsOffset] = 1
         corruptions.append((foldNamed, inlineIdentifier))
       }
       corruptions.append((bytes, identifier | (1 << 25)))
