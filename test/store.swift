@@ -1686,6 +1686,257 @@ final class StoreTests: XCTestCase {
     }
   }
 
+  // Static- and variable-rate FTQ with the 18-bit state window (ccv format bits 26 - 27, w = 1): identifier
+  // 0x8a1eaa + codec + 0x100 w (0x8a1fca ... 0x8a2049), read as ccv format codec | (w << 26). Built-in, plain inline and
+  // folded inline tables, SR (FTQ_N30) and VR (FTQ_VR_N24): every row decodes as ccv decodes it with the window and
+  // reads packed with the window through every external mode; the same bytes under the w = 0 identifier read as before
+  // (16-bit window, other values); w = 2, the gap past the w = 0 block and the unopened codes of the w = 1 block name
+  // no format.
+  func testFTQStateWindowIdentifiers() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let graph = DynamicGraph()
+    let rows = 64
+    let columns = 256
+    let count = rows * columns
+    let windowFormat = Int32(1) << Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT)
+    let SQLITE_TRANSIENT = unsafeBitCast(OpaquePointer(bitPattern: -1), to: sqlite3_destructor_type.self)
+    var tensor: Tensor<Float> = Tensor(.CPU, .NC(rows, columns))
+    for i in 0..<rows {
+      for j in 0..<columns {
+        tensor[i, j] = Float(i + j) * 0.01
+      }
+    }
+    func makeFTQ(_ path: String, _ data: [UInt8], identifier: UInt32) throws {
+      var db: OpaquePointer? = nil
+      XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+      defer { sqlite3_close(db) }
+      var statement: OpaquePointer? = nil
+      XCTAssertEqual(
+        sqlite3_prepare_v2(
+          db,
+          "UPDATE tensors SET type = (type & 0xffffffff) | ?1, datatype = ?2, data = ?3 WHERE name = 'w'",
+          -1, &statement, nil), SQLITE_OK)
+      defer { sqlite3_finalize(statement) }
+      sqlite3_bind_int64(statement, 1, Int64(identifier) << 32)
+      sqlite3_bind_int64(statement, 2, Int64(CCV_16F))
+      data.withUnsafeBytes { buffer in
+        _ = sqlite3_bind_blob(statement, 3, buffer.baseAddress, Int32(buffer.count), SQLITE_TRANSIENT)
+      }
+      XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
+    }
+    func storeRow(_ name: String, _ data: [UInt8], identifier: UInt32) throws -> String {
+      let path = directory.appendingPathComponent("\(name).db").path
+      try graph.openStore(path) { store in
+        try store.write("w", tensor: tensor, strict: true, codec: .i8x(.tmcqn24))
+      }.get()
+      try makeFTQ(path, data, identifier: identifier)
+      return path
+    }
+    // ccv's CPU decode of the bytes with format, as FP16.
+    func decode(_ bytes: [UInt8], format: Int32) -> Tensor<Float16> {
+      let out: Tensor<Float16> = Tensor(.CPU, .NC(rows, columns))
+      bytes.withUnsafeBytes { buffer in
+        XCTAssertEqual(
+          ccv_nnc_dequantize_8i_rowwise_x(
+            buffer.baseAddress, Int32(CCV_16F), Int32(CCV_TENSOR_CPU_MEMORY), buffer.count, columns,
+            format, out.cTensor.pointee.data.u8, count), 0)
+      }
+      return out
+    }
+    func check(
+      _ store: DynamicGraph.Store, _ codec: DynamicGraph.Store.Codec, _ name: String, format: Int32,
+      expected: Tensor<Float16>, bytes: [UInt8]
+    ) throws {
+      let codec = codec.union(.ezm7)
+      let dense = Tensor<Float16>(try XCTUnwrap(store.read("w", codec: codec), "\(name) \(codec)"))
+      var mismatches = 0
+      for i in 0..<rows {
+        for j in 0..<columns where dense[i, j] != expected[i, j] {
+          mismatches += 1
+        }
+      }
+      XCTAssertEqual(mismatches, 0, "\(name) \(codec) dense")
+      let packed = try XCTUnwrap(store.read("w", codec: codec.union(.jit)), "\(name) \(codec)")
+      let info = packed.cTensor.pointee.info
+      XCTAssertEqual(info.datatype & 0xFF000, Int32(CCV_QX), "\(name) \(codec)")
+      XCTAssertEqual((info.datatype & 0xFF) << 12, Int32(CCV_16F), "\(name) \(codec)")
+      XCTAssertEqual(info.reserved, format, "\(name) \(codec)")
+      // The bytes only of a packed tensor that holds them (a raw read of the row is another size).
+      guard info.datatype & 0xFF000 == Int32(CCV_QX),
+        ccv_nnc_tensor_data_size_without_padding(info) >= bytes.count
+      else { return }
+      XCTAssertEqual(
+        Data(bytes: packed.cTensor.pointee.data.u8, count: bytes.count), Data(bytes), "\(name) \(codec)")
+    }
+    let entries: Int32 = 512
+    var checked = 0
+    for vr in [false, true] {
+      // FTQ_N30 (0x8a1ed5 / 0x8a1fd5) and FTQ_VR_N24 with tile row rates 16, 32, 24 and 24.
+      let codec =
+        vr
+        ? Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_VR_BLOCK_FIRST) + (24 - 8) / 2
+        : Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_BLOCK_FIRST) + (30 - 8) / 2
+      XCTAssertEqual(ccv_nnc_8i_rowwise_x_is_ftq_any(codec), 1)
+      let identifier16 = 0x8a1eaa + UInt32(codec)
+      let identifier18 = identifier16 + 0x100
+      XCTAssertEqual(identifier16, vr ? 0x8a1f12 : 0x8a1ed5)
+      XCTAssertEqual(identifier18, vr ? 0x8a2012 : 0x8a1fd5)
+      let format18 = codec | windowFormat
+      XCTAssertEqual(ccv_nnc_8i_rowwise_x_ftq_window(format18), 1)
+      // The payload: random code, zero padding, FP16 row scales (and for VR the tile row offsets in front).
+      var state: UInt32 = vr ? 0x0f1e_2d3c : 0x4b5a_6978
+      let payloadSize = ccv_nnc_8i_rowwise_x_data_size(format18, Int32(CCV_16F), count, columns)
+      XCTAssertEqual(payloadSize, ccv_nnc_8i_rowwise_x_data_size(codec, Int32(CCV_16F), count, columns))
+      var payload = [UInt8](repeating: 0, count: payloadSize)
+      payload.withUnsafeMutableBytes { buffer in
+        let blob = buffer.baseAddress!
+        var codeStart = 0
+        var codeBytes = 0
+        if vr {
+          let rates = [16, 32, 24, 24]
+          var offset: UInt32 = 0
+          for r in 0...rates.count {
+            blob.storeBytes(of: offset.littleEndian, toByteOffset: 4 * r, as: UInt32.self)
+            if r < rates.count { offset += UInt32(columns / 16 * rates[r] / 2) }
+          }
+          codeStart = 4 * (rates.count + 1)
+          codeBytes = Int(offset) * 4
+        } else {
+          let schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(codec, UInt64(rows), UInt64(columns))
+          codeBytes = Int(schedule.code_bits / 8)
+        }
+        for i in 0..<codeBytes {
+          state = state &* 1_664_525 &+ 1_013_904_223
+          blob.storeBytes(of: UInt8(state >> 24), toByteOffset: codeStart + i, as: UInt8.self)
+        }
+        for r in 0..<rows {
+          let scale = Float16(0.001 + Float(r) * 0.0005)
+          blob.storeBytes(
+            of: scale.bitPattern.littleEndian, toByteOffset: payloadSize - 2 * rows + 2 * r, as: UInt16.self)
+        }
+      }
+      for table in ["built-in", "plain", "folded"] {
+        let name = "\(vr ? "vr" : "sr")-\(table)"
+        var bytes = payload
+        var format = format18
+        if table != "built-in" {
+          let folded = table == "folded"
+          var pairs = [Int8](repeating: 0, count: Int(entries) * 2)
+          for i in 0..<pairs.count {
+            state = state &* 1_664_525 &+ 1_013_904_223
+            pairs[i] = folded ? Int8((state >> 8) % 128) : Int8(Int((state >> 8) % 255) - 127)
+          }
+          let slot = ccv_nnc_codebook_register_with_flags(
+            pairs, entries, folded ? Int32(CCV_NNC_CODEBOOK_FOLD) : 0)
+          XCTAssertGreaterThan(slot, 0)
+          format = ccv_nnc_8i_rowwise_x_with_inline_codebook(format18, entries)
+          XCTAssertEqual(ccv_nnc_8i_rowwise_x_ftq_window(format), 1, name)
+          let prefixSize = Int(ccv_nnc_8i_rowwise_x_inline_codebook_size(format))
+          var prefix = [UInt8](repeating: 0, count: prefixSize)
+          prefix.withUnsafeMutableBytes { buffer in
+            XCTAssertEqual(ccv_nnc_codebook_serialize_inline(slot, buffer.baseAddress, prefixSize), prefixSize)
+          }
+          bytes = prefix + payload
+        }
+        let inlineBits: UInt32 = table == "built-in" ? 0 : 0x0E00_0000
+        // ccv's own decodes are the reference: with the window, and the same bytes with the 16-bit window, which differ.
+        let expected = decode(bytes, format: format)
+        let format16 = format & ~Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_MASK)
+        let expected16 = decode(bytes, format: format16)
+        var differs = false
+        for i in 0..<rows {
+          for j in 0..<columns where expected[i, j] != expected16[i, j] {
+            differs = true
+          }
+        }
+        XCTAssertTrue(differs, "\(name): the 16-bit window decodes the bytes to other values")
+        // The 18-bit identifier.
+        let path = try storeRow(name, bytes, identifier: identifier18 | inlineBits)
+        try graph.openStore(path, flags: .readOnly) { store in
+          XCTAssertEqual(store.codec(for: "w"), .i8x, name)
+          try check(store, .i8x, name, format: format, expected: expected, bytes: bytes)
+        }.get()
+        // The 16-bit identifier of the same bytes reads as before: the 16-bit format and values.
+        let path16 = try storeRow("\(name)-16", bytes, identifier: identifier16 | inlineBits)
+        try graph.openStore(path16, flags: .readOnly) { store in
+          XCTAssertEqual(store.codec(for: "w"), .i8x, "\(name) 16")
+          try check(store, .i8x, "\(name) 16", format: format16, expected: expected16, bytes: bytes)
+        }.get()
+        // The 18-bit row as external data in a trailer store, through every external mode.
+        let externalSqlitePath = directory.appendingPathComponent("\(name)-external.db").path
+        let externalPath = externalSqlitePath + "-tensordata"
+        let trailerPath = directory.appendingPathComponent("\(name)_trailer.ckpt").path
+        try graph.openStore(externalSqlitePath, externalStore: externalPath) { store in
+          try store.write("w", tensor: tensor, strict: true, codec: [.i8x(.tmcqn24), .externalData])
+        }.get()
+        let handle = try FileHandle(forUpdating: URL(fileURLWithPath: externalPath))
+        let end = try handle.seekToEnd()
+        let offset = (end + 16_383) / 16_384 * 16_384
+        try handle.seek(toOffset: offset)
+        try handle.write(contentsOf: Data(bytes))
+        try handle.close()
+        var location = [UInt64(offset), UInt64(bytes.count)]
+        let locationBytes = location.withUnsafeMutableBytes { [UInt8]($0) }
+        try makeFTQ(externalSqlitePath, locationBytes, identifier: identifier18 | inlineBits | 0x1000_0000)
+        try DynamicGraph.Store.makeTrailerStore(
+          externalSqlitePath, externalStore: externalPath, to: trailerPath)
+        try graph.openStore(trailerPath, flags: .readOnly) { store in
+          XCTAssertEqual(store.codec(for: "w"), [.i8x, .externalData], name)
+          let modes: [DynamicGraph.Store.Codec] = [
+            .externalData, .externalData(.mmap), .externalData(.wholeFile), .externalOnDemand,
+          ]
+          for mode in modes {
+            try check(store, mode.union(.i8x), "\(name) external", format: format, expected: expected, bytes: bytes)
+          }
+        }.get()
+        checked += 1
+      }
+      // No format: the 20-bit window (w = 2, 0x200 past the 16-bit identifier), and the 22-bit one.
+      var rejected: [UInt32] = [identifier16 + 0x200, identifier16 + 0x300]
+      if !vr {
+        // The gap past the 16-bit block (codec 160) and the codes of the 18-bit block that are not open: n8 (0x8a1fca,
+        // codec 32), n14 (codec 35), VR nm90 (codec 137) and codec 159 (0x8a2049, the block's last), and codec 31
+        // below the block and 160 past it; FTQ_N16 at 18 bits (0x8a1fce) is the first that reads.
+        rejected += [0x8a1f4a, 0x8a1fc9, 0x8a1fca, 0x8a1fcd, 0x8a2033, 0x8a2049, 0x8a204a]
+      }
+      for (index, bad) in rejected.enumerated() {
+        let path = try storeRow("\(vr ? "vr" : "sr")-rejected-\(index)", payload, identifier: bad)
+        try graph.openStore(path, flags: .readOnly) { store in
+          XCTAssertEqual(store.codec(for: "w"), [], String(format: "0x%x", bad))
+          let read = store.read("w", codec: [.i8x, .ezm7, .jit])
+          XCTAssertNotEqual(
+            read.map { $0.cTensor.pointee.info.datatype & 0xFF000 }, Int32(CCV_QX), String(format: "0x%x", bad))
+        }.get()
+      }
+    }
+    XCTAssertEqual(checked, 6)
+    // The first and last codes of the 18-bit block that read: FTQ_N16 (0x8a1fce) and FTQ_VR_N88 (0x8a2032).
+    for (identifier, codec) in [
+      (UInt32(0x8a1fce), Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_N16)),
+      (UInt32(0x8a2032), Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N88)),
+    ] {
+      XCTAssertEqual(identifier, 0x8a1eaa + UInt32(codec) + 0x100)
+      let format = codec | windowFormat
+      let size = ccv_nnc_8i_rowwise_x_data_size(format, Int32(CCV_16F), count, columns)
+      var bytes = [UInt8](repeating: 0, count: size)
+      if ccv_nnc_8i_rowwise_x_is_ftq_vr(codec) != 0 {
+        // Every tile row at n88: the offsets, a zero code and zero scales.
+        for r in 0...(rows / 16) {
+          let offset = UInt32(r * columns / 16 * 88 / 2)
+          withUnsafeBytes(of: offset.littleEndian) { bytes.replaceSubrange((4 * r)..<(4 * r + 4), with: $0) }
+        }
+      }
+      let expected = decode(bytes, format: format)
+      let path = try storeRow(String(format: "edge-%x", identifier), bytes, identifier: identifier)
+      try graph.openStore(path, flags: .readOnly) { store in
+        XCTAssertEqual(store.codec(for: "w"), .i8x, String(format: "0x%x", identifier))
+        try check(store, .i8x, String(format: "0x%x", identifier), format: format, expected: expected, bytes: bytes)
+      }.get()
+    }
+  }
+
   func testWriteTensorWithI8XFormatRejectsInvalidImatrix() throws {
     let graph = DynamicGraph()
     var tensor: Tensor<Float16> = Tensor(.CPU, .NC(4, 128))
@@ -1875,6 +2126,7 @@ final class StoreTests: XCTestCase {
     ("testTMCQFormatsInTrailerStore", testTMCQFormatsInTrailerStore),
     ("testTMCQInlineCodebook", testTMCQInlineCodebook),
     ("testFTQInlineCodebook", testFTQInlineCodebook),
+    ("testFTQStateWindowIdentifiers", testFTQStateWindowIdentifiers),
     ("testI8XJitReadIntoOtherScaleType", testI8XJitReadIntoOtherScaleType),
     (
       "testWriteTensorAndReadBackWithI8XFormatsAndExternalStore",

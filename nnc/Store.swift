@@ -77,16 +77,24 @@ private func i8xXIdentifier(for format: Int32) -> UInt32? {
   case Int32(CCV_NNC_QX_8I_ROWWISE_TMCQ_N32):
     return 0x8a1ec8 | modifier
   default:
-    // Static- and variable-rate FTQ follow 0x8a1eaa + ccv format too: their blocks (32 ... 95, 96 ... 159) are
-    // 0x8a1eca ... 0x8a1f09 and 0x8a1f0a ... 0x8a1f49, of which the open codes N16 ... N88 decode
-    // (ccv_nnc_8i_rowwise_x_is_ftq_any; FTQ_N30 is 0x8a1ed5). They never take Hadamard rows, and the identifier has no
-    // room for a state window (format bits 26 - 27), so only the 16-bit window is written.
-    guard modifier == 0, ccv_nnc_8i_rowwise_x_is_ftq_any(format) != 0,
-      (format & ~Int32(CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)) == 0
+    // Static- and variable-rate FTQ follow 0x8a1eaa + ccv codec + 0x100 w too, w the state window (format bits
+    // 26 - 27, an L = 16 + 2 w bit window): their blocks (32 ... 95, 96 ... 159) are 0x8a1eca ... 0x8a1f09 and
+    // 0x8a1f0a ... 0x8a1f49 with the 16-bit window (w = 0) and 0x8a1fca ... 0x8a2049 with the 18-bit one (w = 1), of
+    // which the open codes N16 ... N88 decode (ccv_nnc_8i_rowwise_x_is_ftq_any; FTQ_N30 is 0x8a1ed5, 0x8a1fd5 at L18).
+    // They never take Hadamard rows, and the identifier has no room for the wider windows (w = 2, 3).
+    let window = ccv_nnc_8i_rowwise_x_ftq_window(format)
+    guard modifier == 0, ccv_nnc_8i_rowwise_x_is_ftq_any(format) != 0, window <= 1,
+      (format
+        & ~(Int32(CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) | Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_MASK))) == 0
     else { return nil }
-    return 0x8a1eaa + UInt32(format)
+    return i8xXFTQIdentifierBase + UInt32(ccv_nnc_8i_rowwise_x_codec(format))
+      + i8xXFTQWindowIdentifierStride * UInt32(window)
   }
 }
+
+// FTQ / FTQ-VR identifiers (see i8xXIdentifier(for:)): 0x8a1eaa + codec + 0x100 w for the state window w = 0 or 1.
+private let i8xXFTQIdentifierBase: UInt32 = 0x8a1eaa
+private let i8xXFTQWindowIdentifierStride: UInt32 = 0x100
 
 private func i8xXFormat(from identifier: UInt32) -> Int32? {
   let modifier: Int32 = (identifier & i8xHadamard256Identifier) != 0
@@ -135,11 +143,15 @@ private func i8xXFormat(from identifier: UInt32) -> Int32? {
   case 0x8a1ec8:
     return Int32(CCV_NNC_QX_8I_ROWWISE_TMCQ_N32) | modifier
   default:
-    let codec = identifier & 0x0fff_ffff & ~i8xHadamard256Identifier
-    guard modifier == 0, codec >= 0x8a1eaa, codec - 0x8a1eaa <= UInt32(CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)
-    else { return nil }
-    let format = Int32(codec - 0x8a1eaa)
-    return ccv_nnc_8i_rowwise_x_is_ftq_any(format) != 0 ? format : nil
+    // FTQ / FTQ-VR: 0x8a1eaa + codec + 0x100 w with the state window w = 0 or 1, read as ccv format codec | (w << 26).
+    // Any other window, and a code of the FTQ blocks that is not open, names no format.
+    let code = identifier & 0x0fff_ffff & ~i8xHadamard256Identifier
+    guard modifier == 0, code >= i8xXFTQIdentifierBase else { return nil }
+    let offset = code - i8xXFTQIdentifierBase
+    let window = offset / i8xXFTQWindowIdentifierStride
+    let codec = Int32(offset % i8xXFTQWindowIdentifierStride)
+    guard window <= 1, ccv_nnc_8i_rowwise_x_is_ftq_any(codec) != 0 else { return nil }
+    return codec | (Int32(window) << Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT))
   }
 }
 
@@ -2676,10 +2688,12 @@ private let i8xXDecodeJit:
   }
   guard tensorOut!.pointee == nil else {
     guard (tensorOut!.pointee!.pointee.info.datatype & 0xFF000) != Int32(CCV_QX) else {
-      // An existing packed tensor must name the same codebook, which sets its size.
+      // An existing packed tensor must name the same codebook, which sets its size, and the same FTQ state window,
+      // which sets how the bytes decode.
       let reserved = tensorOut!.pointee!.pointee.info.reserved
       let codebookMask = Int32(CCV_NNC_QX_8I_ROWWISE_CODEBOOK_SLOT_MASK)
         | Int32(CCV_NNC_QX_8I_ROWWISE_CODEBOOK_INLINE_MASK)
+        | Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_MASK)
       guard (reserved & codebookMask) == (format & codebookMask) else { return 0 }
       // ... and the stored row-scale type, which the bytes are laid out in.
       guard
@@ -5530,7 +5544,7 @@ private let uDecodeJit:
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
       0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
-      0x8a1eca...0x8a1f49:
+      0x8a1eca...0x8a1f49, 0x8a1fca...0x8a2049:
       return i8xXDecodeJit(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6237,7 +6251,7 @@ private func uDecodeJitWithExternalStoreFile(
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
       0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
-      0x8a1eca...0x8a1f49:
+      0x8a1eca...0x8a1f49, 0x8a1fca...0x8a2049:
       return i8xXDecodeJitWithExternalEagerFile(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize, memoryMapFlags)
@@ -6734,7 +6748,7 @@ private let uDecodeJitWithExternalStoreMmap:
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
       0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
-      0x8a1eca...0x8a1f49:
+      0x8a1eca...0x8a1f49, 0x8a1fca...0x8a2049:
       return i8xXDecodeJitWithExternalEagerMmap(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -7208,7 +7222,7 @@ private let uDecodeJitWithExternalOnDemand:
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
       0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
-      0x8a1eca...0x8a1f49:
+      0x8a1eca...0x8a1f49, 0x8a1fca...0x8a2049:
       return i8xXDecodeJitWithExternalOnDemand(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -7425,7 +7439,7 @@ private let uDecodeWithExternalOnDemand:
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
       0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
-      0x8a1eca...0x8a1f49:
+      0x8a1eca...0x8a1f49, 0x8a1fca...0x8a2049:
       return i8xXDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -7490,7 +7504,7 @@ private let uDecodeWithExternalStore:
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
       0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
-      0x8a1eca...0x8a1f49:
+      0x8a1eca...0x8a1f49, 0x8a1fca...0x8a2049:
       return i8xXDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -7550,7 +7564,7 @@ private let uDecode:
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
       0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1ec0, 0x8a1ec1, 0x8a1ec2, 0x8a1ec3,
       0x8a1ec4, 0x8a1ec5, 0x8a1ec6, 0x8a1ec7, 0x8a1ec8,
-      0x8a1eca...0x8a1f49:
+      0x8a1eca...0x8a1f49, 0x8a1fca...0x8a2049:
       return i8xXDecode(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -8577,8 +8591,8 @@ extension DynamicGraph {
           detected = .i8x(.tmcqn30)
         case 0x8a1ec8:
           detected = .i8x(.tmcqn32)
-        case 0x8a1eca...0x8a1f49:
-          // Static- and variable-rate FTQ: read only, through the generic row-wise-x codec.
+        case 0x8a1eca...0x8a1f49, 0x8a1fca...0x8a2049:
+          // Static- and variable-rate FTQ, 16- and 18-bit windows: read only, through the generic row-wise-x codec.
           detected =
             i8xXFormat(from: UInt32(identifier & 0x0fff_ffff) & ~i8xCodebookIdentifierMask) != nil
             ? .i8x : []
