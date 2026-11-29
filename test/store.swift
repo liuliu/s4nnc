@@ -1500,7 +1500,7 @@ final class StoreTests: XCTestCase {
   }
 
   // A static-rate FTQ weight (identifier 0x8a1eaa + ccv format) with its pair codebook inline: the serialized table,
-  // its flags word (plain or quadrant fold) and zeros up to 128 + 2 P bytes, then the payload (code, padding, FP16 row
+  // its flags word (plain, quadrant fold or COSET64 on the fold) and zeros up to 128 + 2 P bytes, then the payload (code, padding, FP16 row
   // scales). It decodes as ccv decodes it, reads packed through every external mode, and a bad table, flags word or
   // scale is not taken as FTQ weights.
   func testFTQInlineCodebook() throws {
@@ -1517,16 +1517,17 @@ final class StoreTests: XCTestCase {
     XCTAssertEqual(ccv_nnc_8i_rowwise_x_is_ftq(codecFormat), 1)
     let entries: Int32 = 512
     let SQLITE_TRANSIENT = unsafeBitCast(OpaquePointer(bitPattern: -1), to: sqlite3_destructor_type.self)
-    for folded in [false, true] {
+    for flags in [Int32(0), Int32(CCV_NNC_CODEBOOK_FOLD),
+      Int32(CCV_NNC_CODEBOOK_FOLD) | Int32(CCV_NNC_CODEBOOK_COSET64)] {
+      let folded = flags != 0
       // A random table (non-negative base pairs for the quadrant fold), serialized the way ccv serializes it.
-      var state: UInt32 = folded ? 0x2468_ace0 : 0x1357_9bdf
+      var state: UInt32 = flags == 0 ? 0x1357_9bdf : flags == 1 ? 0x2468_ace0 : 0x3579_bdf1
       var pairs = [Int8](repeating: 0, count: Int(entries) * 2)
       for i in 0..<pairs.count {
         state = state &* 1_664_525 &+ 1_013_904_223
         pairs[i] = folded ? Int8((state >> 8) % 128) : Int8(Int((state >> 8) % 255) - 127)
       }
-      let slot = ccv_nnc_codebook_register_with_flags(
-        pairs, entries, folded ? Int32(CCV_NNC_CODEBOOK_FOLD) : 0)
+      let slot = ccv_nnc_codebook_register_with_flags(pairs, entries, flags)
       XCTAssertGreaterThan(slot, 0)
       let format = ccv_nnc_8i_rowwise_x_with_inline_codebook(codecFormat, entries)
       let prefixSize = Int(ccv_nnc_8i_rowwise_x_inline_codebook_size(format))
@@ -1592,7 +1593,7 @@ final class StoreTests: XCTestCase {
         }
         XCTAssertEqual(sqlite3_step(statement), SQLITE_DONE)
       }
-      let name = folded ? "folded" : "plain"
+      let name = flags == 0 ? "plain" : flags == 1 ? "folded" : "coset64"
       let inlineIdentifier = identifier | 0x0E00_0000
       // A bad crc32, table value, prefix padding byte, unknown flags bit or negative row scale is not taken as FTQ
       // weights, nor is a file-level codebook id. (A row no decoder takes reads as raw bytes of its datatype, as for any
@@ -1605,13 +1606,19 @@ final class StoreTests: XCTestCase {
         corruptions.append((bad, inlineIdentifier))
       }
       var badFlags = bytes
-      badFlags[flagsOffset] |= 2
+      badFlags[flagsOffset] |= 4
       corruptions.append((badFlags, inlineIdentifier))
+      // COSET64 without the fold (flags 2) is not a flags word.
+      var cosetAlone = bytes
+      cosetAlone[flagsOffset] = 2
+      corruptions.append((cosetAlone, inlineIdentifier))
       if !folded {
-        // A folded table needs non-negative base pairs.
-        var foldNamed = bytes
-        foldNamed[flagsOffset] = 1
-        corruptions.append((foldNamed, inlineIdentifier))
+        // A folded table, COSET64 or not, needs non-negative base pairs.
+        for named: UInt8 in [1, 3] {
+          var foldNamed = bytes
+          foldNamed[flagsOffset] = named
+          corruptions.append((foldNamed, inlineIdentifier))
+        }
       }
       corruptions.append((bytes, identifier | (1 << 25)))
       for (index, (bad, badIdentifier)) in corruptions.enumerated() {
