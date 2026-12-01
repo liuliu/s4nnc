@@ -53,6 +53,12 @@ private func i8xXIdentifier(for format: Int32) -> UInt32? {
     return 0x8a1eb5 | modifier
   case Int32(CCV_NNC_QX_8I_ROWWISE_IQ1_M):
     return 0x8a1eb6 | modifier
+  case Int32(CCV_NNC_QX_8I_ROWWISE_TMCQ_N16)...Int32(CCV_NNC_QX_8I_ROWWISE_TMCQ_N32):
+    guard modifier == 0 else { return nil }
+    return 0x8a1eb7 + UInt32(format - Int32(CCV_NNC_QX_8I_ROWWISE_TMCQ_N16))
+  case Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_N16)...Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_N88):
+    guard modifier == 0 else { return nil }
+    return 0x8a1ec0 + UInt32(format - Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_N16))
   default:
     return nil
   }
@@ -86,6 +92,13 @@ private func i8xXFormat(from identifier: UInt32) -> Int32? {
     return Int32(CCV_NNC_QX_8I_ROWWISE_IQ1_S) | modifier
   case 0x8a1eb6:
     return Int32(CCV_NNC_QX_8I_ROWWISE_IQ1_M) | modifier
+  case 0x8a1eb7...0x8a1ebf:
+    // Tiled formats cannot be rotated.
+    guard modifier == 0 else { return nil }
+    return Int32(CCV_NNC_QX_8I_ROWWISE_TMCQ_N16) + Int32(identifier & 0x0fff_ffff) - 0x8a1eb7
+  case 0x8a1ec0...0x8a1ee4:
+    guard modifier == 0 else { return nil }
+    return Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_N16) + Int32(identifier & 0x0fff_ffff) - 0x8a1ec0
   default:
     return nil
   }
@@ -2380,6 +2393,8 @@ private let i8xXDecode:
     let partialRowCount = maxDecodedElements / rowLength
     let partialDataSize = ccv_nnc_8i_rowwise_x_data_size(
       format, dataType, maxDecodedElements, rowLength)
+    // TMCQ and FTQ tiles span 16 rows, so other row counts have no valid prefix.
+    guard partialDataSize > 0 else { return 0 }
     let partialScaleOffset = partialDataSize - partialRowCount * elementSize
     let partialScaleSize = partialRowCount * elementSize
     let partialData = UnsafeMutableRawPointer.allocate(
@@ -4884,7 +4899,7 @@ private let uDecodeJit:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
       return i8xXDecodeJit(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -5572,7 +5587,7 @@ private func uDecodeJitWithExternalStoreFile(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize, memoryMapFlags)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
       return i8xXDecodeJitWithExternalEagerFile(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize, memoryMapFlags)
@@ -6050,7 +6065,7 @@ private let uDecodeJitWithExternalStoreMmap:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
       return i8xXDecodeJitWithExternalEagerMmap(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6505,7 +6520,7 @@ private let uDecodeJitWithExternalOnDemand:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
       return i8xXDecodeJitWithExternalOnDemand(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6720,7 +6735,7 @@ private let uDecodeWithExternalOnDemand:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
       return i8xXDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6783,7 +6798,7 @@ private let uDecodeWithExternalStore:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
       return i8xXDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6841,7 +6856,7 @@ private let uDecode:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
       return i8xXDecode(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -7747,6 +7762,9 @@ extension DynamicGraph {
           detected = .i8x(.iq1s)
         case 0x8a1eb6:
           detected = .i8x(.iq1m)
+        case 0x8a1eb7...0x8a1ee4:
+          // TMCQ / FTQ: decoded by .i8x, with no packed write codec of their own yet.
+          detected = .i8x
         default:
           detected = []
         }
