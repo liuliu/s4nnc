@@ -349,6 +349,38 @@ final class OpsTests: XCTestCase {
     XCTAssertEqual(counts.rawValue[2], 3)
   }
 
+  func testScatterAddAddendAndGate() throws {
+    let graph = DynamicGraph()
+    let rows = graph.variable(Tensor<Float32>([1, 2, 3, 4, 5, 6], .CPU, .NC(3, 2)))
+    let index = graph.variable(Tensor<Int32>([1, 0, 1], .CPU, .C(3)))
+    let addend = graph.variable(Tensor<Float32>([10, 20, 30, 40], .CPU, .NC(2, 2)))
+    let gate = graph.variable(Tensor<Float32>([0, Float32(log(3.0))], .CPU, .C(2)))
+    // The scattered sum is [[3, 4], [6, 8]], and the gate weighs the addend's rows by 1/2 and 3/4.
+    let expected: [[Float32]] = [[3, 4, 6, 8], [13, 24, 36, 48], [8, 14, 28.5, 38]]
+    for (i, inputCount) in [2, 3, 4].enumerated() {
+      let inputs = (0..<inputCount).map { _ in Input() }
+      let model = Model(
+        inputs,
+        [
+          Functional.scatterAdd(
+            count: 2, inputs[0], index: inputs[1], addend: inputCount > 2 ? inputs[2] : nil,
+            gate: inputCount > 3 ? inputs[3] : nil)
+        ])
+      let rest: [DynamicGraph_Any] = Array([index, addend, gate][0..<(inputCount - 1)])
+      let modelOutput = DynamicGraph.Tensor<Float32>(model(inputs: rows, rest)[0]).rawValue
+      let output = Functional.scatterAdd(
+        count: 2, input: rows, index: index, addend: inputCount > 2 ? addend : nil,
+        gate: inputCount > 3 ? gate : nil
+      ).rawValue
+      XCTAssertEqual(modelOutput.shape, [2, 2])
+      XCTAssertEqual(output.shape, [2, 2])
+      for j in 0..<4 {
+        XCTAssertEqual(modelOutput[j / 2, j % 2], expected[i][j], accuracy: 1e-5)
+        XCTAssertEqual(output[j / 2, j % 2], expected[i][j], accuracy: 1e-5)
+      }
+    }
+  }
+
   static let allTests = [
     ("testDivision", testDivision),
     ("testScalarDivision1", testScalarDivision1),
@@ -372,5 +404,6 @@ final class OpsTests: XCTestCase {
     ("testSort", testSort),
     ("testPartition", testPartition),
     ("testUniqueConsecutive", testUniqueConsecutive),
+    ("testScatterAddAddendAndGate", testScatterAddAddendAndGate),
   ]
 }

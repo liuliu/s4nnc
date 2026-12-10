@@ -539,16 +539,21 @@ extension Functional {
     return T(outputs[0])
   }
 
-  /// Scatter add tensor with a index tensor.
+  /// Scatter add tensor with a index tensor. With an addend of the output's shape, the output is
+  /// the scattered sum plus the addend, or plus sigmoid(gate) * addend with its gate logits, one
+  /// per output row.
   public static func scatterAdd<T: DynamicGraph.TensorGroup, U: DynamicGraph.TensorGroup>(
-    count: Int, input: T, index: U, streamContext: StreamContext? = nil
+    count: Int, input: T, index: U, addend: T? = nil, gate: T? = nil,
+    streamContext: StreamContext? = nil
   ) -> T where U.ElementNumeric == Int32, T.AnyTensor == U.AnyTensor {
+    precondition(gate == nil || addend != nil, "gate needs an addend")
     var params = CmdParamsFactory.factory.newParams()
     params.scatter_add.bincount = Int32(count)
     params.size.dim = (1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     let cmd = ccv_nnc_cmd(CCV_NNC_SCATTER_ADD_FORWARD, nil, params, 0)
+    let restInputs: [DynamicGraph_Any?] = [index] + [addend, gate].compactMap { $0 }
     let outputs = exec(
-      cmd: cmd, hint: ccv_nnc_no_hint, inputs: input, index, outputSize: 1,
+      cmd: cmd, hint: ccv_nnc_no_hint, inputs: input, restInputs, outputSize: 1,
       streamContext: streamContext)
     return T(outputs[0])
   }

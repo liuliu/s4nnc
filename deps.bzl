@@ -17,8 +17,8 @@ def s4nnc_deps():
         git_repository,
         name = "ccv",
         remote = "https://github.com/liuliu/ccv.git",
-        commit = "aac7a6710ed43d40146cd32b7dd33c826216037c",
-        shallow_since = "1796096750 -0500",
+        commit = "30694406706d017720cdcef073b0ec3954e6a924",
+        shallow_since = "1796867260 -0500",
     )
 
     _maybe(

@@ -616,6 +616,223 @@ final class ModelTests: XCTestCase {
     }
   }
 
+  func testNGramHashAndLookupModels() throws {
+    let graph = DynamicGraph()
+    let multipliers: [Int64] = [
+      Int64(bitPattern: 0x9E37_79B9_7F4A_7C15), 0x2545_F491_4F6C_DD1D, 0x1405_7B7E_F767_814F,
+    ]
+    let sizes: [Int32] = [3, 5, 7, 11]
+    let offsets: [Int32] = [0, 3, 8, 15]
+    // Row r decodes to (1 + (r % 8) / 8) * 2^(r / 8): each E4M3 byte has that exponent and
+    // mantissa, and its scale is 2^0.
+    let tableRows = 26
+    var table = [UInt8](repeating: 127, count: tableRows * 33)
+    for r in 0..<tableRows {
+      for c in 0..<32 {
+        table[r * 33 + c] = UInt8(((7 + r / 8) << 3) | (r % 8))
+      }
+    }
+    let tokenMap: [Int32] = (0..<16).map { Int32(($0 * 7 + 3) % 16) }
+    // The 2 tokens before the chunk, then its 5 tokens.
+    let raw: [Int32] = [5, 1, 2, 5, 9, 4, 12]
+    for useMap in [false, true] {
+      let eos: Int32? = useMap ? nil : 5
+      let mapped: (Int32) -> UInt64 = {
+        UInt64(UInt32(bitPattern: useMap ? tokenMap[Int($0)] : $0))
+      }
+      let inputs = (0..<(useMap ? 7 : 6)).map { _ in Input() }
+      let (rows, nextContext) = NGramHash(ngram: 3, headsPerNGram: 2, eos: eos.map { Int($0) })(
+        context: inputs[0], tokens: inputs[1], multipliers: inputs[2], sizes: inputs[3],
+        offsets: inputs[4], tokenMap: useMap ? inputs[6] : nil)
+      let embeddings = NGramLookup(Float.self, headDimension: 32)(table: inputs[5], rows: rows)
+      let model = Model(inputs, [embeddings, nextContext])
+      let context = graph.variable(Tensor<Int32>(Array(raw[0..<2]), .CPU, .C(2)))
+      var rest: [DynamicGraph_Any] = [
+        graph.variable(Tensor<Int32>(Array(raw[2...]), .CPU, .C(5))),
+        graph.variable(Tensor<Int64>(multipliers, .CPU, .C(3))),
+        graph.variable(Tensor<Int32>(sizes, .CPU, .C(4))),
+        graph.variable(Tensor<Int32>(offsets, .CPU, .C(4))),
+        graph.variable(Tensor<UInt8>(table, .CPU, .NC(tableRows, 33))),
+      ]
+      if useMap {
+        rest.append(graph.variable(Tensor<Int32>(tokenMap, .CPU, .C(16))))
+      }
+      let outputs = model(inputs: context, rest)
+      let output = DynamicGraph.Tensor<Float>(outputs[0])
+      XCTAssertEqual(output.shape[0], 5)
+      XCTAssertEqual(output.shape[1], 4 * 32)
+      for t in 0..<5 {
+        let position = 2 + t
+        for h in 0..<4 {
+          var hash = mapped(raw[position]) &* UInt64(bitPattern: multipliers[0])
+          var ended = false
+          for g in 1...(h / 2 + 1) {
+            let previous = ended ? eos! : raw[position - g]
+            hash ^= mapped(previous) &* UInt64(bitPattern: multipliers[g])
+            ended = ended || previous == eos
+          }
+          let row = Int(hash % UInt64(sizes[h]) + UInt64(offsets[h]))
+          let value = (1 + Float(row % 8) / 8) * Float(1 << (row / 8))
+          for c in 0..<32 {
+            XCTAssertEqual(output.rawValue[t, h * 32 + c], value, "token \(t), head \(h)")
+          }
+        }
+      }
+      let next = DynamicGraph.Tensor<Int32>(outputs[1])
+      XCTAssertEqual(next.rawValue[0], 4)
+      XCTAssertEqual(next.rawValue[1], 12)
+    }
+  }
+
+  func testGatedResidualModel() throws {
+    let graph = DynamicGraph()
+    let (count, channels, rank, rows) = (2, 4, 3, 2)
+    let width = count * channels
+    let (epsilon, scale): (Float, Float) = (1e-5, 0.75)
+    let streams = (0..<(rows * width)).map { Float($0 % 7 - 3) * 0.5 }
+    let block = (0..<(rows * channels)).map { Float($0 % 5 - 2) * 0.25 }
+    let previousWriteGate = (0..<(rows * count)).map { Float($0 % 4) * 0.25 }
+    let norm = (0..<width).map { 0.5 + 0.05 * Float($0 % 9) }
+    let down = (0..<(rank * width)).map { Float($0 % 11 - 5) * 0.05 }
+    let up = (0..<(width * rank)).map { Float($0 % 13 - 6) * 0.05 }
+    let writeGateWeight = (0..<(count * width)).map { Float($0 % 9 - 4) * 0.05 }
+    // The updated streams, the mixed input and the write gate.
+    func expected(hasUpdate: Bool) -> ([Float], [Float], [Float]) {
+      var s = streams
+      if hasUpdate {
+        for t in 0..<rows {
+          for g in 0..<count {
+            for c in 0..<channels {
+              s[t * width + g * channels + c] +=
+                scale * previousWriteGate[t * count + g] * block[t * channels + c]
+            }
+          }
+        }
+      }
+      var input = [Float](repeating: 0, count: rows * channels)
+      var writeGate = [Float](repeating: 0, count: rows * count)
+      for t in 0..<rows {
+        var n = [Float](repeating: 0, count: width)
+        for g in 0..<count {
+          let stream = (0..<channels).map { s[t * width + g * channels + $0] }
+          let rms = (stream.map { $0 * $0 }.reduce(0, +) / Float(channels) + epsilon).squareRoot()
+          for c in 0..<channels {
+            n[g * channels + c] = stream[c] / rms * norm[g * channels + c]
+          }
+        }
+        let hidden = (0..<rank).map { r -> Float in
+          let mix = (0..<width).map { down[r * width + $0] * n[$0] }.reduce(0, +)
+          return mix / (1 + exp(-mix))
+        }
+        for c in 0..<channels {
+          var sum: Float = 0
+          for g in 0..<count {
+            let i = g * channels + c
+            let dot = (0..<rank).map { up[i * rank + $0] * hidden[$0] }.reduce(0, +)
+            sum += n[i] / (1 + exp(-dot))
+          }
+          input[t * channels + c] = sum / Float(count)
+        }
+        for g in 0..<count {
+          let dot = (0..<width).map { writeGateWeight[g * width + $0] * n[$0] }.reduce(0, +)
+          writeGate[t * count + g] = 1 / (1 + exp(-dot))
+        }
+      }
+      return (s, input, writeGate)
+    }
+    let variants: [(hasWriteGate: Bool, hasUpdate: Bool, half: Bool)] = [
+      (true, true, false), (false, true, false), (true, false, false), (false, false, false),
+      (true, true, true),
+    ]
+    for (hasWriteGate, hasUpdate, half) in variants {
+      let gatedResidual = GatedResidual(
+        count: count, rank: rank, epsilon: epsilon, scale: scale, hasWriteGate: hasWriteGate,
+        hasUpdate: hasUpdate, outputDataType: half ? .Float16 : nil)
+      let inputs = (0..<(hasUpdate ? 3 : 1)).map { _ in Input() }
+      var outputs: [Model.IO]
+      if hasUpdate {
+        let (input, writeGate, updatedStreams) = gatedResidual(
+          streams: inputs[0], block: inputs[1], writeGate: inputs[2])
+        XCTAssertEqual(writeGate != nil, hasWriteGate)
+        outputs = [input] + (writeGate.map { [$0] } ?? []) + [updatedStreams]
+      } else {
+        let (input, writeGate) = gatedResidual(streams: inputs[0])
+        XCTAssertEqual(writeGate != nil, hasWriteGate)
+        outputs = [input] + (writeGate.map { [$0] } ?? [])
+      }
+      let model = Model(inputs, outputs)
+      let first = graph.variable(Tensor<Float>(streams, .CPU, .NC(rows, width)))
+      let rest: [DynamicGraph_Any] =
+        hasUpdate
+        ? [
+          graph.variable(Tensor<Float>(block, .CPU, .NC(rows, channels))),
+          graph.variable(Tensor<Float>(previousWriteGate, .CPU, .NC(rows, count))),
+        ] : []
+      model.compile(inputs: [first] + rest)
+      gatedResidual.parameters(for: .index(0)).copy(
+        from: Tensor<Float>(norm, .CPU, .HWC(1, count, channels)))
+      gatedResidual.parameters(for: .index(1)).copy(
+        from: Tensor<Float>(down, .CPU, .NC(rank, width)))
+      gatedResidual.parameters(for: .index(2)).copy(from: Tensor<Float>(up, .CPU, .NC(width, rank)))
+      if hasWriteGate {
+        gatedResidual.parameters(for: .index(3)).copy(
+          from: Tensor<Float>(writeGateWeight, .CPU, .NC(count, width)))
+      }
+      let results = model(inputs: first, rest)
+      XCTAssertEqual(results.count, 1 + (hasWriteGate ? 1 : 0) + (hasUpdate ? 1 : 0))
+      let (updated, input, writeGate) = expected(hasUpdate: hasUpdate)
+      for t in 0..<rows {
+        for c in 0..<channels {
+          let value =
+            half
+            ? Float(DynamicGraph.Tensor<Float16>(results[0]).rawValue[t, c])
+            : DynamicGraph.Tensor<Float>(results[0]).rawValue[t, c]
+          XCTAssertEqual(value, input[t * channels + c], accuracy: half ? 2e-3 : 1e-5)
+        }
+      }
+      if hasWriteGate {
+        let output = DynamicGraph.Tensor<Float>(results[1]).rawValue
+        for t in 0..<rows {
+          for g in 0..<count {
+            XCTAssertEqual(output[t, g], writeGate[t * count + g], accuracy: 1e-5)
+          }
+        }
+      }
+      if hasUpdate {
+        let output = DynamicGraph.Tensor<Float>(results[hasWriteGate ? 2 : 1]).rawValue
+        for t in 0..<rows {
+          for i in 0..<width {
+            XCTAssertEqual(output[t, i], updated[t * width + i], accuracy: 1e-5)
+          }
+        }
+      }
+    }
+  }
+
+  func testMoERoutingScores() throws {
+    let graph = DynamicGraph()
+    let logits: [Float] = [2, 0, 1, -1]
+    let logitsVariable = graph.variable(Tensor<Float>(logits, .CPU, .NC(1, 4)))
+    let bias = graph.variable(Tensor<Float>([0, 0, 0, 0], .CPU, .C(4)))
+    let activation = graph.variable(Tensor<Float>([3, 5], .CPU, .NC(1, 2)))
+    // Every score picks experts 0 and 2, and their weights are their scores normalized: a softmax
+    // over the token's logits normalizes to exp(logit) over the picked experts.
+    let scores: [(scoring: MoERouting.Scoring, score: (Float) -> Float)] = [
+      (.sqrtSoftplus, { log(1 + exp($0)).squareRoot() }),
+      (.sigmoid, { 1 / (1 + exp(-$0)) }),
+      (.softmax, { exp($0) }),
+    ]
+    for (scoring, score) in scores {
+      let routing = MoERouting(kth: 2, scoring: scoring)
+      let weights = DynamicGraph.Tensor<Float>(
+        routing(inputs: logitsVariable, bias, activation)[1]
+      ).rawValue
+      let sum = score(logits[0]) + score(logits[2])
+      XCTAssertEqual(weights[0], score(logits[0]) / sum, accuracy: 1e-5)
+      XCTAssertEqual(weights[1], score(logits[2]) / sum, accuracy: 1e-5)
+    }
+  }
+
   static let allTests = [
     ("testScaledDotProductArgPartitionCandidatePool", testScaledDotProductArgPartitionCandidatePool),
     ("testModel", testModel),
@@ -636,5 +853,8 @@ final class ModelTests: XCTestCase {
     ("testCustomModel", testCustomModel),
     ("testModelShareWeights", testModelShareWeights),
     ("testPad", testPad),
+    ("testNGramHashAndLookupModels", testNGramHashAndLookupModels),
+    ("testGatedResidualModel", testGatedResidualModel),
+    ("testMoERoutingScores", testMoERoutingScores),
   ]
 }

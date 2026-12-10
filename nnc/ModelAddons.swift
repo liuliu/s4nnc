@@ -317,14 +317,33 @@ public final class HyperConnection: Model {
 /// grouped by expert as usual.
 /// A positive `normalizationEpsilon` normalizes weights using the selected
 /// probability sum plus epsilon. Zero retains the denominator floor of 2^-14.
+/// The bias only picks the experts; their unbiased scores are normalized.
 public final class MoERouting: Model {
+  /// How each expert is scored from its logit.
+  public enum Scoring {
+    /// sqrt(softplus(logit)).
+    case sqrtSoftplus
+    /// sigmoid(logit).
+    case sigmoid
+    /// The softmax of the token's logits, as Qwen4 routes.
+    case softmax
+
+    fileprivate var flags: Int32 {
+      switch self {
+      case .sqrtSoftplus: return 0
+      case .sigmoid: return Int32(CCV_NNC_MOE_ROUTING_SIGMOID)
+      case .softmax: return Int32(CCV_NNC_MOE_ROUTING_SOFTMAX)
+      }
+    }
+  }
+
   required init(_ model: OpaquePointer) {
     super.init(model)
   }
 
   public init(
     kth: Int, weightScale: Float = 1, normalizationEpsilon: Float = 0, preselected: Bool = false,
-    singleInputToken: Bool = false, sigmoid: Bool = false, name: String = ""
+    singleInputToken: Bool = false, scoring: Scoring = .sqrtSoftplus, name: String = ""
   ) {
     precondition(kth > 0, "kth must be positive")
     precondition(weightScale > 0, "weightScale must be positive")
@@ -337,10 +356,8 @@ public final class MoERouting: Model {
     params.moe_routing.weight_scale = weightScale
     params.moe_routing.normalization_epsilon = normalizationEpsilon
     params.moe_routing.preselected = preselected ? 1 : 0
-    // Sigmoid scores experts with sigmoid(logit) rather than sqrt(softplus(logit)).
     params.moe_routing.flags =
-      (singleInputToken ? Int32(CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN) : 0)
-      | (sigmoid ? Int32(CCV_NNC_MOE_ROUTING_SIGMOID) : 0)
+      (singleInputToken ? Int32(CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN) : 0) | scoring.flags
     let cmd = ccv_nnc_cmd(CCV_NNC_MOE_ROUTING_FORWARD, nil, params, 0)
     var io = ccv_cnnp_cmd_exec_io_t()
     io.type = Int32(CCV_CNNP_IO)
@@ -366,6 +383,83 @@ public final class MoEWeightStreaming: Model {
     precondition(routingWidth > 0, "routingWidth must be positive")
     super.init(
       ccv_cnnp_moe_weights_streaming(Int32(residentSlots), Int32(routingWidth), name))
+  }
+}
+
+/// The rows of hashed n-gram tables, as Qwen4's per-layer embedding and DeepSeek 4.1's Engram read
+/// them. Head `h` hashes a token with the `h / headsPerNGram + 1` tokens before it, so there are
+/// `heads = (ngram - 1) * headsPerNGram` heads, bigrams first. It owns no parameters.
+public final class NGramHash: Model {
+  required init(_ model: OpaquePointer) {
+    super.init(model)
+  }
+
+  /// - Parameters:
+  ///   - ngram: The longest n-gram, at least 2.
+  ///   - headsPerNGram: Heads per n-gram length.
+  ///   - eos: The end of sequence token: older tokens before one read as it. `nil` for none.
+  ///   - stateCheckpointCount: The next context also keeps the context before each of the last
+  ///     this many tokens.
+  public init(
+    ngram: Int, headsPerNGram: Int, eos: Int? = nil, stateCheckpointCount: Int = 0,
+    name: String = ""
+  ) {
+    precondition(ngram >= 2, "ngram must be at least 2")
+    precondition(headsPerNGram >= 1, "headsPerNGram must be positive")
+    precondition(eos.map { $0 >= 0 && $0 <= Int(Int32.max) } ?? true, "eos must be a token")
+    precondition(stateCheckpointCount >= 0, "stateCheckpointCount must be non-negative")
+    super.init(
+      ccv_cnnp_ngram_hash(
+        Int32(ngram), Int32(headsPerNGram), Int32(eos ?? -1), Int32(stateCheckpointCount), name))
+  }
+
+  /// The `ngram - 1` tokens before the chunk, the tokens `[T]`, the 64-bit multipliers `[ngram]`
+  /// or `[L, ngram]`, each head's table size and first row `[heads]` or `[L, heads]`, and
+  /// optionally a token map `[vocabulary]` the tokens are hashed through. Returns the rows
+  /// `[T, heads]` or `[L, T, heads]` and the next context `[ngram - 1 + stateCheckpointCount]`.
+  public func callAsFunction(
+    context: ModelIOConvertible, tokens: ModelIOConvertible, multipliers: ModelIOConvertible,
+    sizes: ModelIOConvertible, offsets: ModelIOConvertible, tokenMap: ModelIOConvertible? = nil
+  ) -> (rows: Model.IO, nextContext: Model.IO) {
+    let outputs: Model.IO
+    if let tokenMap = tokenMap {
+      outputs = self(context, tokens, multipliers, sizes, offsets, tokenMap)
+    } else {
+      outputs = self(context, tokens, multipliers, sizes, offsets)
+    }
+    return (outputs[0], outputs[1])
+  }
+}
+
+/// Rows of an n-gram table, each `headDimension` E4M3 bytes then `headDimension / 32` E8M0
+/// scales, decoded. The table is an input rather than a parameter, so it can be a tensor mapped
+/// on demand from its file, which a lookup reads through a row cache.
+public final class NGramLookup: Model {
+  required init(_ model: OpaquePointer) {
+    super.init(model)
+  }
+
+  /// - Parameters:
+  ///   - dataType: The output type: `Float`, `Float16` or `BFloat16`.
+  ///   - headDimension: Values per row, a multiple of 32.
+  ///   - cacheRows: Rows a table read from its file keeps in memory, 0 for the default.
+  public init<T: TensorNumeric>(
+    _ dataType: T.Type, headDimension: Int, cacheRows: Int = 0, name: String = ""
+  ) {
+    precondition(
+      T.dataType == .Float32 || T.dataType == .Float16 || T.dataType == .BFloat16,
+      "the output must be Float, Float16 or BFloat16")
+    precondition(
+      headDimension >= 32 && headDimension % 32 == 0, "headDimension must be a multiple of 32")
+    precondition(cacheRows >= 0, "cacheRows must be non-negative")
+    super.init(
+      ccv_cnnp_ngram_lookup(Int32(headDimension), Int32(cacheRows), T.dataType.toC, name))
+  }
+
+  /// The table `[rows, headDimension + headDimension / 32]` of bytes and the row IDs `[T, heads]`
+  /// or `[N]`. Returns the rows decoded, `[T, heads * headDimension]` or `[N, headDimension]`.
+  public func callAsFunction(table: ModelIOConvertible, rows: ModelIOConvertible) -> Model.IO {
+    return self(table, rows)
   }
 }
 
@@ -515,20 +609,27 @@ public final class GatedDelta: Model {
   ///     its bias `[valueHeads * keyDim]` and per head scale `[valueHeads]` (FP32); the log decay is
   ///     `sigmoidGateLowerBound * sigmoid(scale * (gate + bias))`. Needs `logDecay`.
   ///   - sigmoidBeta: Beta is sigmoid of the beta input.
+  ///   - softplusGate: The decay input is a raw per head gate `[B, T, valueHeads]`, and the call
+  ///     takes its bias `[valueHeads]` and per head scale `[valueHeads]` (FP32); the log decay is
+  ///     `-scale * softplus(gate + bias)`, as in Qwen3-Next and Qwen4. Needs `logDecay`, and
+  ///     excludes `sigmoidGateLowerBound`.
   public init(
     logDecay: Bool, stateCheckpointCount: Int = 0,
     queryKeyL2Norm: Bool = false, queryScale: Float = 1,
-    sigmoidGateLowerBound: Float? = nil, sigmoidBeta: Bool = false, name: String = ""
+    sigmoidGateLowerBound: Float? = nil, sigmoidBeta: Bool = false, softplusGate: Bool = false,
+    name: String = ""
   ) {
     precondition(sigmoidGateLowerBound == nil || logDecay)
+    precondition(!softplusGate || (logDecay && sigmoidGateLowerBound == nil))
     precondition(queryKeyL2Norm || queryScale == 1)
     super.init(
       ccv_cnnp_gated_delta(
         logDecay ? 1 : 0, Int32(stateCheckpointCount), queryKeyL2Norm ? 1 : 0, queryScale,
-        sigmoidGateLowerBound != nil ? 1 : 0, sigmoidGateLowerBound ?? 0, sigmoidBeta ? 1 : 0, name))
+        sigmoidGateLowerBound != nil ? 1 : 0, sigmoidGateLowerBound ?? 0, sigmoidBeta ? 1 : 0,
+        softplusGate ? 1 : 0, name))
   }
 
-  /// With a sigmoid gate: the raw gate, then its bias and per head scale.
+  /// With a sigmoid or softplus gate: the raw gate, then its bias and per head scale.
   public func callAsFunction(
     queries q: ModelIOConvertible, keys k: ModelIOConvertible, values v: ModelIOConvertible,
     gate: ModelIOConvertible, beta: ModelIOConvertible, state: ModelIOConvertible,
@@ -668,6 +769,77 @@ public final class MessageGate: Model {
   /// The state and message `[..., channels]`. Returns the gated state, in the state's shape.
   public func callAsFunction(state: ModelIOConvertible, message: ModelIOConvertible) -> Model.IO {
     self(state, message)
+  }
+}
+
+/// A gated residual over `count` hyper-connection streams `[..., count * channels]` in FP32. Each
+/// stream `g` is RMS-normalized and scaled by its norm weights into `n[g]`, and the streams mix
+/// into one input for the block, the mean over `g` of sigmoid(up(swish(down(n))))[g] * n[g]. With
+/// `hasWriteGate`, it also returns the write gate sigmoid(writeGate(n)) `[..., count]`, the weight
+/// of the block's output in each stream. With `hasUpdate`, it first adds the previous block's
+/// output times `scale` times its write gate to each stream, and returns the updated streams. It
+/// owns the norm weights `[1, count, channels]` in FP32, the down projection
+/// `[rank, count * channels]`, the up projection `[count * channels, rank]`, then the write-gate
+/// projection `[count, count * channels]`, in that order. It has no backward pass.
+public final class GatedResidual: Model {
+  // Which call the model takes, nil for a copy, whose C model does not say.
+  private let hasUpdate: Bool?
+
+  required init(_ model: OpaquePointer) {
+    hasUpdate = nil
+    super.init(model)
+  }
+
+  /// - Parameters:
+  ///   - dataType: The type of the projections, `nil` for the streams' type.
+  ///   - outputDataType: The type of the mixed input, `nil` for the projections' type.
+  public init(
+    count: Int, rank: Int, epsilon: Float, scale: Float, hasWriteGate: Bool, hasUpdate: Bool,
+    dataType: DataType? = nil, outputDataType: DataType? = nil, trainable: Bool? = nil,
+    name: String = ""
+  ) {
+    precondition(count >= 1, "count must be positive")
+    precondition(rank >= 1, "rank must be positive")
+    precondition(epsilon.isFinite && epsilon > 0, "epsilon must be finite and positive")
+    precondition(scale.isFinite, "scale must be finite")
+    let floatingPoint: [DataType] = [.Float32, .Float16, .BFloat16]
+    precondition(
+      dataType.map { floatingPoint.contains($0) } ?? true,
+      "dataType must be Float32, Float16 or BFloat16")
+    precondition(
+      outputDataType.map { floatingPoint.contains($0) } ?? true,
+      "outputDataType must be Float32, Float16 or BFloat16")
+    self.hasUpdate = hasUpdate
+    super.init(
+      ccv_cnnp_gated_residual(
+        Int32(count), Int32(rank), epsilon, scale, hasWriteGate ? 1 : 0, hasUpdate ? 1 : 0,
+        dataType?.toC ?? 0, outputDataType?.toC ?? 0,
+        trainable == true ? 1 : (trainable == false ? 0 : -1), name))
+  }
+
+  /// The streams `[..., count * channels]` in FP32, for a model without `hasUpdate`. Returns the
+  /// mixed input `[..., channels]`, then with `hasWriteGate` the write gate `[..., count]` in FP32.
+  public func callAsFunction(streams: ModelIOConvertible) -> (
+    input: Model.IO, writeGate: Model.IO?
+  ) {
+    precondition(hasUpdate != true, "a model with hasUpdate also takes block and writeGate")
+    let outputs = self(streams)
+    let hasWriteGate = ccv_cnnp_model_output_size(cModel) > 1
+    // A single output needs no extraction.
+    return (hasWriteGate ? outputs[0] : outputs, hasWriteGate ? outputs[1] : nil)
+  }
+
+  /// The streams `[..., count * channels]` in FP32, the previous block's output `[..., channels]`
+  /// and its write gate `[..., count]` in FP32, for a model with `hasUpdate`. Returns the mixed
+  /// input `[..., channels]`, then with `hasWriteGate` the write gate `[..., count]`, then the
+  /// updated streams `[..., count * channels]`, both in FP32.
+  public func callAsFunction(
+    streams: ModelIOConvertible, block: ModelIOConvertible, writeGate: ModelIOConvertible
+  ) -> (input: Model.IO, writeGate: Model.IO?, updatedStreams: Model.IO) {
+    precondition(hasUpdate != false, "a model without hasUpdate only takes streams")
+    let outputs = self(streams, block, writeGate)
+    let hasWriteGate = ccv_cnnp_model_output_size(cModel) > 2
+    return (outputs[0], hasWriteGate ? outputs[1] : nil, outputs[hasWriteGate ? 2 : 1])
   }
 }
 
@@ -2666,7 +2838,11 @@ extension ModelIOConvertible {
   }
 }
 
-/// ScatterAdd model.
+/// ScatterAdd model. It takes the rows and their output indices, then optionally an addend of the
+/// output's shape and its gate logits, one per output row, which may be a column of a wider tensor:
+/// the output is the scattered sum plus sigmoid(gate) * addend, or plus the addend without a gate,
+/// as a mixture of experts adds its gated shared expert to the routed rows. The addend and the gate
+/// have the rows' type, and the backward pass does not take them.
 public final class ScatterAdd: Model {
   required init(_ model: OpaquePointer) {
     super.init(model)
@@ -2681,20 +2857,24 @@ public final class ScatterAdd: Model {
 extension Functional {
   public static func scatterAdd(
     count: Int, countPerOutput: Int? = nil, _ input: ModelIOConvertible,
-    index: ModelIOConvertible
+    index: ModelIOConvertible, addend: ModelIOConvertible? = nil, gate: ModelIOConvertible? = nil
   )
     -> Model.IO
   {
-    return ScatterAdd(count: count, countPerOutput: countPerOutput)(input, index)
+    return scatterAdd(
+      count: count, countPerOutput: countPerOutput, input: input, index: index, addend: addend,
+      gate: gate)
   }
 
   public static func scatterAdd(
     count: Int, countPerOutput: Int? = nil, input: ModelIOConvertible,
-    index: ModelIOConvertible
+    index: ModelIOConvertible, addend: ModelIOConvertible? = nil, gate: ModelIOConvertible? = nil
   )
     -> Model.IO
   {
-    return ScatterAdd(count: count, countPerOutput: countPerOutput)(input, index)
+    precondition(gate == nil || addend != nil, "gate needs an addend")
+    let inputs: [ModelIOConvertible] = [input, index] + [addend, gate].compactMap { $0 }
+    return ScatterAdd(count: count, countPerOutput: countPerOutput)(inputs)
   }
 }
 
