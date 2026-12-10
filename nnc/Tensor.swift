@@ -864,6 +864,22 @@ extension Tensor {
   }
 }
 
+/// How a tensor created from a file reads it.
+public enum TensorFileMapping {
+  /// Map the file now, as a regular mmap; on Metal, into one buffer, so no larger than the
+  /// device's maxBufferLength.
+  case mapped
+  /// Read only the pages a command reads, when it reads them, on Metal. Mapped elsewhere.
+  case onDemand
+
+  fileprivate var flags: Int32 {
+    switch self {
+    case .mapped: return Int32(CCV_NNC_TENSOR_MEMORY_MAP_EAGER)
+    case .onDemand: return Int32(CCV_NNC_TENSOR_MEMORY_MAP_ON_DEMAND)
+    }
+  }
+}
+
 /// Basic tensor type.
 public struct Tensor<Element: TensorNumeric>: AnyTensor {
 
@@ -990,6 +1006,45 @@ public struct Tensor<Element: TensorNumeric>: AnyTensor {
       toCTensorParams(kind, dataType: Element.dataType, format: format, shape: shape),
       0)!
     self.init(AnyTensorStorage(cTensor, original: bindLifetimeOf))
+  }
+
+  /**
+   * Create a read-only tensor whose data is a file's bytes from an offset, without copying them
+   * into memory. Mapped on demand on Metal, a large table of which a model reads a few rows, such
+   * as an Engram file, stays on disk.
+   *
+   * - Parameters:
+   *   - kind: Which device this tensor is on.
+   *   - format: The format of the tensor.
+   *   - shape: The shape of the tensor.
+   *   - filePath: The file to read.
+   *   - offset: Where the tensor's data starts in the file, a multiple of the page size.
+   *   - mode: Whether the file is mapped now or read on demand.
+   * - Returns: nil if the file cannot be opened, ends before the tensor's data does, or cannot be
+   *   mapped.
+   */
+  public init?(
+    _ kind: DeviceKind, format: TensorFormat, shape: TensorShape, filePath: String, offset: Int = 0,
+    mode: TensorFileMapping
+  ) {
+    precondition(
+      offset >= 0 && offset % Int(getpagesize()) == 0, "offset must be a multiple of the page size")
+    let params = toCTensorParams(kind, dataType: Element.dataType, format: format, shape: shape)
+    let fd = open(filePath, O_RDONLY)
+    guard fd >= 0 else { return nil }
+    var fileStat = stat()
+    let statResult = fstat(fd, &fileStat)
+    close(fd)
+    let dataSize = Int(ccv_nnc_tensor_data_size_without_padding(params))
+    guard statResult == 0, Int(fileStat.st_size) - offset >= dataSize else { return nil }
+    let cTensor = ccv_nnc_tensor_new_from_file(params, filePath, off_t(offset), mode.flags)!
+    // ccv returns a tensor even when it cannot map the file, or on Metal cannot make the buffer.
+    let data = UnsafeMutableRawPointer(cTensor.pointee.data.u8)
+    guard dataSize == 0 || (data != nil && data != UnsafeMutableRawPointer(bitPattern: -1)) else {
+      ccv_nnc_tensor_free(cTensor)
+      return nil
+    }
+    self.init(AnyTensorStorage(cTensor))
   }
 
   @inlinable

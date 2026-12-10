@@ -3,6 +3,7 @@ import C_nnc
 #elseif canImport(C_swiftpm_nnc)
 import C_swiftpm_nnc
 #endif
+import Foundation
 import NNC
 import XCTest
 
@@ -833,6 +834,67 @@ final class ModelTests: XCTestCase {
     }
   }
 
+  func testNGramLookupFromFile() throws {
+    // A page of other bytes, then the table. Row r decodes to (1 + (r % 8) / 8) * 2^(r / 8): each
+    // E4M3 byte has that exponent and mantissa, and its scale is 2^0.
+    let pageSize = Int(getpagesize())
+    let tableRows = 26
+    var bytes = [UInt8](repeating: 0xFF, count: pageSize)
+    for r in 0..<tableRows {
+      bytes += [UInt8](repeating: UInt8(((7 + r / 8) << 3) | (r % 8)), count: 32) + [127]
+    }
+    let filePath = NSTemporaryDirectory() + "ngram_lookup_\(UUID().uuidString).table"
+    XCTAssertTrue(FileManager.default.createFile(atPath: filePath, contents: Data(bytes)))
+    defer { try? FileManager.default.removeItem(atPath: filePath) }
+    XCTAssertNil(
+      Tensor<UInt8>(
+        .CPU, format: .NHWC, shape: [tableRows + 1, 33], filePath: filePath, offset: pageSize,
+        mode: .mapped))
+    XCTAssertNil(
+      Tensor<UInt8>(
+        .CPU, format: .NHWC, shape: [1, 33], filePath: filePath + ".missing", mode: .mapped))
+    // A directory opens and has a size, but cannot be mapped.
+    let directoryPath = NSTemporaryDirectory() + "ngram_lookup_\(UUID().uuidString)"
+    try FileManager.default.createDirectory(
+      atPath: directoryPath, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(atPath: directoryPath) }
+    XCTAssertNil(
+      Tensor<UInt8>(.CPU, format: .NHWC, shape: [1, 33], filePath: directoryPath, mode: .mapped))
+    let graph = DynamicGraph()
+    let modes: [TensorFileMapping] = [.mapped, .onDemand]
+    let devices: [Bool] = DeviceKind.GPUs.count > 0 ? [false, true] : [false]
+    var run = 0
+    for onGPU in devices {
+      for mode in modes {
+        // Other rows each run, so an output left from the last run does not match.
+        let rows: [Int32] = [0, 9, 25, 17].map { ($0 + Int32(5 * run)) % Int32(tableRows) }
+        run += 1
+        let device: DeviceKind = onGPU ? .GPU(0) : .CPU
+        let table = Tensor<UInt8>(
+          device, format: .NHWC, shape: [tableRows, 33], filePath: filePath, offset: pageSize,
+          mode: mode)!
+        if !onGPU {
+          XCTAssertEqual(table[0, 0], 7 << 3)
+          XCTAssertEqual(table[25, 31], (10 << 3) | 1)
+          XCTAssertEqual(table[25, 32], 127)
+        }
+        let rowsTensor = Tensor<Int32>(rows, .CPU, .NC(2, 2))
+        let output = NGramLookup(Float.self, headDimension: 32)(
+          inputs: graph.variable(table), graph.variable(onGPU ? rowsTensor.toGPU(0) : rowsTensor))
+        let values = DynamicGraph.Tensor<Float>(output[0]).rawValue.toCPU()
+        XCTAssertEqual(values.shape, [2, 64])
+        for i in 0..<4 {
+          let row = Int(rows[i])
+          let value = (1 + Float(row % 8) / 8) * Float(1 << (row / 8))
+          for c in 0..<32 {
+            XCTAssertEqual(
+              values[i / 2, (i % 2) * 32 + c], value, "GPU \(onGPU), \(mode), row \(row)")
+          }
+        }
+      }
+    }
+  }
+
   static let allTests = [
     ("testScaledDotProductArgPartitionCandidatePool", testScaledDotProductArgPartitionCandidatePool),
     ("testModel", testModel),
@@ -856,5 +918,6 @@ final class ModelTests: XCTestCase {
     ("testNGramHashAndLookupModels", testNGramHashAndLookupModels),
     ("testGatedResidualModel", testGatedResidualModel),
     ("testMoERoutingScores", testMoERoutingScores),
+    ("testNGramLookupFromFile", testNGramLookupFromFile),
   ]
 }
