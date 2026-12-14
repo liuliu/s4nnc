@@ -99,6 +99,12 @@ private func i8xXFormat(from identifier: UInt32) -> Int32? {
   case 0x8a1ec0...0x8a1ee4:
     guard modifier == 0 else { return nil }
     return Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_N16) + Int32(identifier & 0x0fff_ffff) - 0x8a1ec0
+  case 0x8a1ee5:
+    guard modifier == 0 else { return nil }
+    return Int32(CCV_NNC_QX_8I_ROWWISE_NVFP4)
+  case 0x8a1ee6:
+    guard modifier == 0 else { return nil }
+    return Int32(CCV_NNC_QX_8I_ROWWISE_MXFP4)
   default:
     return nil
   }
@@ -1825,6 +1831,11 @@ private let i8xDecode:
     data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params, tensorOut,
     decoded, decodedSize
     in
+  if identifier == 0x8a1ee5 || identifier == 0x8a1ee6 {
+    return i8xXDecode(
+      data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
+      tensorOut, decoded, decodedSize)
+  }
   guard identifier == 0x8a1e9b else { return 0 }
   guard
     dataType == Int32(CCV_64F) || dataType == Int32(CCV_32F) || dataType == Int32(CCV_16F)
@@ -4899,7 +4910,7 @@ private let uDecodeJit:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
       return i8xXDecodeJit(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -5587,7 +5598,7 @@ private func uDecodeJitWithExternalStoreFile(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize, memoryMapFlags)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
       return i8xXDecodeJitWithExternalEagerFile(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize, memoryMapFlags)
@@ -6065,7 +6076,7 @@ private let uDecodeJitWithExternalStoreMmap:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
       return i8xXDecodeJitWithExternalEagerMmap(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6520,7 +6531,7 @@ private let uDecodeJitWithExternalOnDemand:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
       return i8xXDecodeJitWithExternalOnDemand(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6735,7 +6746,7 @@ private let uDecodeWithExternalOnDemand:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
       return i8xXDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6798,7 +6809,7 @@ private let uDecodeWithExternalStore:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
       return i8xXDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6856,7 +6867,7 @@ private let uDecode:
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
     case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee4:
+      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
       return i8xXDecode(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -7762,8 +7773,8 @@ extension DynamicGraph {
           detected = .i8x(.iq1s)
         case 0x8a1eb6:
           detected = .i8x(.iq1m)
-        case 0x8a1eb7...0x8a1ee4:
-          // TMCQ / FTQ: decoded by .i8x, with no packed write codec of their own yet.
+        case 0x8a1eb7...0x8a1ee6:
+          // TMCQ / FTQ / NVFP4 / MXFP4: decoded by .i8x, with no packed write codec of their own yet.
           detected = .i8x
         default:
           detected = []
