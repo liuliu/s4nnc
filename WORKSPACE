@@ -5,9 +5,9 @@ load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
 git_repository(
     name = "ccv",
-    commit = "f18a2aff947a2e23b7fb5600acf3b9948a497918",
+    commit = "e83d9bda46f5f27833a5ab1d164ba6aa4bb4c861",
     remote = "https://github.com/liuliu/ccv.git",
-    shallow_since = "1797462813 -0500",
+    shallow_since = "1797564191 -0500",
 )
 
 load("@ccv//config:ccv.bzl", "ccv_deps", "ccv_setting")

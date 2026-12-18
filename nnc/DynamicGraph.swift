@@ -854,12 +854,17 @@ extension DynamicGraph {
      */
     public static let disableMFAAttentionSpecializingC = EnableBits(
       rawValue: UInt64(CCV_NNC_DISABLE_MFA_ATTENTION_SPECIALIZING_C))
+    /**
+     * Disable the fast fence for file-backed n-gram lookups. The caller waits for the rows on the CPU.
+     */
+    public static let disableMFANGramLookupFastFence = EnableBits(
+      rawValue: UInt64(CCV_NNC_DISABLE_MFA_NGRAM_LOOKUP_FAST_FENCE))
     public static let allCases: [EnableBits] = [
       .disableMixedMPSGEMM, .disableMixedMPSSoftMax, .disableMmapMTLBuffer,
       .disableMFA, .disableMFAGEMM, .disableMFAAttention, .disableMFANeuralAccelerators,
       .disableMFAAppleNeuralEngine, .disableMFAAppleNeuralEngineAndGpu,
       .disableMFAGEMMSpecializingM,
-      .disableMFAAttentionSpecializingC
+      .disableMFAAttentionSpecializingC, .disableMFANGramLookupFastFence
     ]
   }
 
