@@ -249,12 +249,13 @@ public final class WalshHadamardTransform: Model {
 
 /// Hyper-connection split, fused pre-weighted residual reduction, expansion, or fused mix.
 /// Expansion computes `post * block + transpose(combination) * residual`.
+/// With shared vectors `[count]` for post and combination, the latter is diagonal.
 public final class HyperConnection: Model {
   public enum Operation {
     case split
     case splitWeightedSum
     case expand
-    /// Expansion of `block + addend`, with the FP32 addend after the expansion inputs.
+    /// Expansion of `block + addend`. The last input matches the block’s shape and data type.
     case expandSum
     /// Inputs: residual `[..., count, hidden]`, incoming pre-mix `[..., count]`, mixing projection
     /// `[2 * count + count * count, count * hidden]`, scale `[3]`, base `[2 * count + count * count]`
@@ -309,6 +310,20 @@ public final class HyperConnection: Model {
       ccv_cnnp_hyper_connection(
         Int32(count), Int32(sinkhornIterations), epsilon, operation.normEpsilon,
         operation.cValue, name))
+  }
+}
+
+/// Read FP32 residual streams `[..., count, hidden]` with shared FP32 weights `[count]`.
+/// Apply RMSNorm with a learned scale over hidden and cast the result to `outputDataType`.
+public final class HyperConnectionReadNormed: Model {
+  required init(_ model: OpaquePointer) {
+    super.init(model)
+  }
+
+  public init(epsilon: Float, outputDataType: DataType, name: String = "") {
+    precondition(epsilon > 0)
+    precondition(outputDataType == .Float32 || outputDataType == .Float16)
+    super.init(ccv_cnnp_hyper_connection_read_normed(epsilon, outputDataType.toC, name))
   }
 }
 
@@ -627,6 +642,27 @@ public final class GatedDelta: Model {
         logDecay ? 1 : 0, Int32(stateCheckpointCount), queryKeyL2Norm ? 1 : 0, queryScale,
         sigmoidGateLowerBound != nil ? 1 : 0, sigmoidGateLowerBound ?? 0, sigmoidBeta ? 1 : 0,
         softplusGate ? 1 : 0, name))
+  }
+
+  /// With `softplusGate`, DeltaProduct packs keys and values by reflection, then head.
+  /// The gates `[B, T, reflections + 1, valueHeads]` hold one beta vector per reflection
+  /// followed by the raw decay gate. Decay and readout happen once per token.
+  public func callAsFunction(
+    queries q: ModelIOConvertible, keys k: ModelIOConvertible, values v: ModelIOConvertible,
+    packedGates: ModelIOConvertible, state: ModelIOConvertible,
+    gateBias: ModelIOConvertible, gateScale: ModelIOConvertible
+  ) -> (output: Model.IO, state: Model.IO) {
+    let outputs = self(q, k, v, packedGates, state, gateBias, gateScale)
+    return (outputs[0], outputs[1])
+  }
+
+  public func callAsFunction<T: DynamicGraph.TensorGroup, U: DynamicGraph.TensorGroup>(
+    queries q: T, keys k: T, values v: T, packedGates: T, state: U, gateBias: U, gateScale: U,
+    streamContext: StreamContext? = nil
+  ) -> (output: T, state: U) where U.ElementNumeric == Float32, T.AnyTensor == U.AnyTensor {
+    let outputs = self(
+      inputs: q, k, v, packedGates, state, gateBias, gateScale, streamContext: streamContext)
+    return (T(outputs[0]), U(outputs[1]))
   }
 
   /// With a sigmoid or softplus gate: the raw gate, then its bias and per head scale.
@@ -1141,6 +1177,30 @@ extension ModelIOConvertible {
   }
 }
 
+/// Square the positive part of `softCap * tanh(x / softCap)`.
+public final class TanhSquaredReLU: Model {
+  required init(_ model: OpaquePointer) {
+    super.init(model)
+  }
+
+  public init(softCap: Float = 1, name: String = "") {
+    super.init(ccv_cnnp_tanh_squared_relu(softCap, name))
+  }
+
+  public func callAsFunction<T: DynamicGraph.TensorGroup>(
+    _ input: T, streamContext: StreamContext? = nil
+  ) -> T {
+    let outputs = self(inputs: input, streamContext: streamContext)
+    return T(outputs[0])
+  }
+}
+
+extension ModelIOConvertible {
+  public func tanhSquaredReLU(softCap: Float = 1) -> Model.IO {
+    return TanhSquaredReLU(softCap: softCap)(self)
+  }
+}
+
 /// A tanh activation model.
 public final class Tanh: Model {
   required init(_ model: OpaquePointer) {
@@ -1565,6 +1625,33 @@ public final class RMSNormCmul: Model {
     _ input: T, _ multiplier: T, streamContext: StreamContext? = nil
   ) -> T {
     let outputs = self(inputs: input, multiplier, streamContext: streamContext)
+    return T(outputs[0])
+  }
+}
+
+/// Apply RMSNorm to `x * SiLU(gate)`. For `[B, T, H, D]`, use `axis: [3]` and
+/// `scaleAxis: [2, 3]` for a different FP32 scale per head and channel.
+/// An empty `scaleAxis` omits the scale.
+public final class RMSNormAfterGate: Model {
+  required init(_ model: OpaquePointer) {
+    super.init(model)
+  }
+
+  public init(
+    epsilon: Float, axis: [Int], scaleAxis: [Int], trainable: Bool? = nil, name: String = ""
+  ) {
+    precondition(!axis.isEmpty && axis.count <= CCV_NNC_MAX_DIM_ALLOC)
+    precondition(scaleAxis.count <= CCV_NNC_MAX_DIM_ALLOC)
+    super.init(
+      ccv_cnnp_rmsnorm_after_gate(
+        epsilon, axis.map { Int32($0) }, Int32(axis.count), scaleAxis.map { Int32($0) },
+        Int32(scaleAxis.count), trainable == true ? 1 : (trainable == false ? 0 : -1), name))
+  }
+
+  public func callAsFunction<T: DynamicGraph.TensorGroup>(
+    _ input: T, _ gate: T, streamContext: StreamContext? = nil
+  ) -> T {
+    let outputs = self(inputs: input, gate, streamContext: streamContext)
     return T(outputs[0])
   }
 }

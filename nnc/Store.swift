@@ -59,6 +59,9 @@ private func i8xXIdentifier(for format: Int32) -> UInt32? {
   case Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_N16)...Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_N88):
     guard modifier == 0 else { return nil }
     return 0x8a1ec0 + UInt32(format - Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_N16))
+  case Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16)...Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N88):
+    guard modifier == 0 else { return nil }
+    return 0x8a1f00 + UInt32(format - Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16))
   default:
     return nil
   }
@@ -105,6 +108,9 @@ private func i8xXFormat(from identifier: UInt32) -> Int32? {
   case 0x8a1ee6:
     guard modifier == 0 else { return nil }
     return Int32(CCV_NNC_QX_8I_ROWWISE_MXFP4)
+  case 0x8a1f00...0x8a1f24:
+    guard modifier == 0 else { return nil }
+    return Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16) + Int32(identifier & 0x0fff_ffff) - 0x8a1f00
   default:
     return nil
   }
@@ -1831,7 +1837,7 @@ private let i8xDecode:
     data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params, tensorOut,
     decoded, decodedSize
     in
-  if identifier == 0x8a1ee5 || identifier == 0x8a1ee6 {
+  if (0x8a1eb7...0x8a1ee6).contains(identifier) || (0x8a1f00...0x8a1f24).contains(identifier) {
     return i8xXDecode(
       data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
       tensorOut, decoded, decodedSize)
@@ -4909,8 +4915,7 @@ private let uDecodeJit:
       return i8xDecodeJit(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
-    case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
+    case 0x8a1eab...0x8a1ee6, 0x8a1f00...0x8a1f24:
       return i8xXDecodeJit(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -5597,8 +5602,7 @@ private func uDecodeJitWithExternalStoreFile(
       return i8xDecodeJitWithExternalEagerFile(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize, memoryMapFlags)
-    case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
+    case 0x8a1eab...0x8a1ee6, 0x8a1f00...0x8a1f24:
       return i8xXDecodeJitWithExternalEagerFile(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize, memoryMapFlags)
@@ -6075,8 +6079,7 @@ private let uDecodeJitWithExternalStoreMmap:
       return i8xDecodeJitWithExternalEagerMmap(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
-    case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
+    case 0x8a1eab...0x8a1ee6, 0x8a1f00...0x8a1f24:
       return i8xXDecodeJitWithExternalEagerMmap(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6530,8 +6533,7 @@ private let uDecodeJitWithExternalOnDemand:
       return i8xDecodeJitWithExternalOnDemand(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
-    case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
+    case 0x8a1eab...0x8a1ee6, 0x8a1f00...0x8a1f24:
       return i8xXDecodeJitWithExternalOnDemand(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6745,8 +6747,7 @@ private let uDecodeWithExternalOnDemand:
       return i8xDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
-    case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
+    case 0x8a1eab...0x8a1ee6, 0x8a1f00...0x8a1f24:
       return i8xXDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6808,8 +6809,7 @@ private let uDecodeWithExternalStore:
       return i8xDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
-    case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
+    case 0x8a1eab...0x8a1ee6, 0x8a1f00...0x8a1f24:
       return i8xXDecodeWithExternalStore(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -6866,8 +6866,7 @@ private let uDecode:
       return i8xDecode(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
-    case 0x8a1eab, 0x8a1eac, 0x8a1ead, 0x8a1eae, 0x8a1eaf, 0x8a1eb0, 0x8a1eb1, 0x8a1eb2,
-      0x8a1eb3, 0x8a1eb4, 0x8a1eb5, 0x8a1eb6, 0x8a1eb7...0x8a1ee6:
+    case 0x8a1eab...0x8a1ee6, 0x8a1f00...0x8a1f24:
       return i8xXDecode(
         data, dataSize, dataType, dimensions, dimensionCount, identifier, context, params,
         tensorOut, decoded, decodedSize)
@@ -7725,12 +7724,12 @@ extension DynamicGraph {
       let SQLITE_TRANSIENT = unsafeBitCast(
         OpaquePointer(bitPattern: -1), to: sqlite3_destructor_type.self)
       sqlite3_bind_text(selectCodec, 1, key, -1, SQLITE_TRANSIENT)
-      let codec: Codec?
+      defer { sqlite3_finalize(selectCodec) }
       if sqlite3_step(selectCodec) == SQLITE_ROW {
         let type = sqlite3_column_int64(selectCodec, 0)
-        let identifier = (type >> 32) & 0xffff_ffff
+        let identifier = UInt32(truncatingIfNeeded: type >> 32)
         var detected: Codec
-        switch identifier & 0x0fff_ffff & ~Int64(i8xHadamard256Identifier) {
+        switch identifier & 0x0fff_ffff & ~i8xHadamard256Identifier {
         case 0x217:
           detected = .zip
         case 0xf7217:
@@ -7747,7 +7746,7 @@ extension DynamicGraph {
           detected = .q7p
         case 0x8a1e8b:
           detected = .q8p
-        case 0x8a1e9b:
+        case 0x8a1e9b, 0x8a1eb7...0x8a1ee6, 0x8a1f00...0x8a1f24:
           detected = .i8x
         case 0x8a1eab:
           detected = .i8x(.q4k)
@@ -7773,24 +7772,19 @@ extension DynamicGraph {
           detected = .i8x(.iq1s)
         case 0x8a1eb6:
           detected = .i8x(.iq1m)
-        case 0x8a1eb7...0x8a1ee6:
-          // TMCQ / FTQ / NVFP4 / MXFP4: decoded by .i8x, with no packed write codec of their own yet.
-          detected = .i8x
         default:
           detected = []
         }
-        if detected.contains(.i8x), (identifier & Int64(i8xHadamard256Identifier)) != 0 {
-          detected = .i8x([detected.i8xFormat!, .hadamard256])
+        if detected.contains(.i8x), (identifier & i8xHadamard256Identifier) != 0 {
+          guard let format = detected.i8xFormat, !format.isEmpty else { return [] }
+          detected = .i8x([format, .hadamard256])
         }
         if (identifier & 0x1000_0000) != 0 {
           detected.formUnion(.externalData)
         }
-        codec = detected
-      } else {
-        codec = nil
+        return detected
       }
-      sqlite3_finalize(selectCodec)
-      return codec
+      return nil
     }
 
     /**

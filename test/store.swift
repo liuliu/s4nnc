@@ -1,7 +1,11 @@
+#if canImport(C_nnc)
+import C_nnc
+#elseif canImport(C_swiftpm_nnc)
+import C_swiftpm_nnc
+#endif
+import Foundation
 import NNC
 import XCTest
-import C_nnc
-import Foundation
 
 final class StoreTests: XCTestCase {
   private func removeFiles(_ paths: String...) {
@@ -1115,6 +1119,34 @@ final class StoreTests: XCTestCase {
     }
   }
 
+  func testI8XTiledDecode() throws {
+    // At 16 x 512 every rate has a distinct 128-byte-aligned scale offset.
+    let tensor = Tensor<Float>(.CPU, .NC(16, 512))
+    let scales = (1...16).map { Float($0) }
+    // A zero payload selects 8 from the pair table, adjusted to 4 for COSET64.
+    let table = Data(repeating: 8, count: 1024)
+    let formats: [(Int, Int32, Int, Float)] = [
+      (0x8a1eb7, Int32(CCV_NNC_QX_8I_ROWWISE_TMCQ_N16), 9, 8),
+      (0x8a1ec0, Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_N16), 37, 8),
+      (0x8a1f00, Int32(CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16), 37, 4),
+    ]
+    for (identifier, format, count, expected) in formats {
+      for i in 0..<count {
+        let size = ccv_nnc_8i_rowwise_x_data_size(format + Int32(i), Int32(CCV_32F), 16 * 512, 512)
+        var data = withUnsafeBytes(of: UInt32(identifier + i)) { Data($0) }
+        withUnsafeBytes(of: tensor.cTensor.pointee.info) { data.append(contentsOf: $0) }
+        data.append(table)
+        scales.withUnsafeBytes { bytes in
+          data.append(Data(count: size - table.count - bytes.count))
+          data.append(contentsOf: bytes)
+        }
+        let dense = try XCTUnwrap(Tensor<Float>(data: data, using: .i8x))
+        XCTAssertEqual(dense[0, 0], expected)
+        XCTAssertEqual(dense[15, 511], 16 * expected)
+      }
+    }
+  }
+
   func testIQ1FormatsInTrailerStore() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1376,6 +1408,7 @@ final class StoreTests: XCTestCase {
     ("testWriteTensorAndReadBackWithI8XImatrix", testWriteTensorAndReadBackWithI8XImatrix),
     ("testWriteTensorAndReadBackWithI8XFormats", testWriteTensorAndReadBackWithI8XFormats),
     ("testI8XHadamard256RoundTrip", testI8XHadamard256RoundTrip),
+    ("testI8XTiledDecode", testI8XTiledDecode),
     ("testIQ1FormatsInTrailerStore", testIQ1FormatsInTrailerStore),
     (
       "testWriteTensorAndReadBackWithI8XFormatsAndExternalStore",

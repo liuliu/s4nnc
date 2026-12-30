@@ -293,6 +293,97 @@ final class ModelTests: XCTestCase {
     XCTAssertEqual(output.rawValue[1], -0.2, accuracy: 1e-5)
   }
 
+  func testTanhSquaredReLU() {
+    let graph = DynamicGraph()
+    let values: [Float] = [-4, 0, 1, 8]
+    let x = graph.variable(Tensor<Float>(values, .CPU, .NC(1, 4)))
+    let input = Input()
+    let model = Model([input], [input.tanhSquaredReLU(softCap: 2)])
+    let outputs = [
+      TanhSquaredReLU(softCap: 2)(x),
+      Functional.tanhSquaredReLU(x, softCap: 2),
+      DynamicGraph.Tensor<Float>(model(inputs: x)[0]),
+    ]
+    for output in outputs {
+      for i in values.indices {
+        let y = 2 * tanh(max(0, values[i]) / 2)
+        XCTAssertEqual(output.rawValue[0, i], y * y, accuracy: 1e-5)
+      }
+    }
+  }
+
+  func testRMSNormAfterGate() {
+    let graph = DynamicGraph()
+    let values: [Float] = [1, -3, 2, -1]
+    let gates: [Float] = [1, -2, 2, 3]
+    let x = graph.variable(Tensor<Float>(values, .CPU, .NHWC(1, 1, 2, 2)))
+    let gate = graph.variable(Tensor<Float>(gates, .CPU, .NHWC(1, 1, 2, 2)))
+    let scale: [Float] = [0.5, 1.5, -1, 2]
+    let norm = RMSNormAfterGate(epsilon: 1e-5, axis: [3], scaleAxis: [2, 3])
+    norm.compile(inputs: x, gate)
+    norm.parameters.copy(from: Tensor<Float>(scale, .CPU, .NHWC(1, 1, 2, 2)))
+    let scaled = norm(x, gate).rawValue
+    let plain = RMSNormAfterGate(epsilon: 1e-5, axis: [3], scaleAxis: [])(x, gate).rawValue
+    let gated = values.indices.map { i in values[i] * gates[i] / (1 + exp(-gates[i])) }
+    for head in 0..<2 {
+      let a = gated[head * 2]
+      let b = gated[head * 2 + 1]
+      let rms = sqrt((a * a + b * b) / 2 + 1e-5)
+      for j in 0..<2 {
+        let i = head * 2 + j
+        XCTAssertEqual(plain[0, 0, head, j], gated[i] / rms, accuracy: 1e-5)
+        XCTAssertEqual(scaled[0, 0, head, j], gated[i] * scale[i] / rms, accuracy: 1e-5)
+      }
+    }
+  }
+
+  func testHyperConnectionReadNormed() {
+    let graph = DynamicGraph()
+    let x = graph.variable(Tensor<Float>([1, 3, 2, 2, 2, 1, 1, 6], .CPU, .HWC(2, 2, 2)))
+    let weights = graph.variable(Tensor<Float>([2, -1], .CPU, .C(2)))
+    // The same two stream weights collapse the rows to [0, 4] and [3, -4].
+    for type in [DataType.Float32, .Float16] {
+      let read = HyperConnectionReadNormed(epsilon: 1e-5, outputDataType: type)
+      read.compile(inputs: x, weights)
+      read.parameters.copy(from: Tensor<Float>([0.5, -2], .CPU, .WC(1, 2)))
+      let y = read(inputs: x, weights)[0]
+      let actual: Tensor<Float>
+      if type == .Float16 {
+        actual = Tensor<Float>(from: y.as(of: Float16.self).rawValue)
+      } else {
+        actual = y.as(of: Float.self).rawValue
+      }
+      XCTAssertEqual(Array(actual.shape), [2, 2])
+      let tolerance: Float = type == .Float16 ? 2e-3 : 1e-5
+      XCTAssertEqual(actual[0, 0], 0, accuracy: tolerance)
+      XCTAssertEqual(actual[0, 1], -8 / sqrt(8 + 1e-5), accuracy: tolerance)
+      XCTAssertEqual(actual[1, 0], 1.5 / sqrt(12.5 + 1e-5), accuracy: tolerance)
+      XCTAssertEqual(actual[1, 1], 8 / sqrt(12.5 + 1e-5), accuracy: tolerance)
+    }
+  }
+
+  func testGatedDeltaProduct() {
+    let graph = DynamicGraph()
+    let q = graph.variable(Tensor<Float>([2, 1], .CPU, .NHWC(1, 2, 1, 1)))
+    let k = graph.variable(Tensor<Float>([1, 1, 1, 1, 1, 1], .CPU, .NHWC(1, 2, 3, 1)))
+    let v = graph.variable(Tensor<Float>([2, 5, 8, 0.5, 3, 6], .CPU, .NHWC(1, 2, 3, 1)))
+    let gates = graph.variable(Tensor<Float>([0, 0, 0, -1, 0, 0, 0, -1], .CPU, .NHWC(1, 2, 4, 1)))
+    let state = graph.variable(Tensor<Float>([16], .CPU, .NHWC(1, 1, 1, 1)))
+    let bias = graph.variable(Tensor<Float>([1], .CPU, .C(1)))
+    let scale = graph.variable(Tensor<Float>([2], .CPU, .C(1)))
+    let delta = GatedDelta(
+      logDecay: true, stateCheckpointCount: 1, sigmoidBeta: true, softplusGate: true)
+    let result = delta(
+      queries: q, keys: k, values: v, packedGates: gates, state: state, gateBias: bias,
+      gateScale: scale)
+    // Decay by 1/4 once per token, then average with each of its three values.
+    // The states after the updates are (3, 4, 6) and (1, 2, 4).
+    XCTAssertEqual(result.output.rawValue[0, 0, 0, 0], 12, accuracy: 1e-5)
+    XCTAssertEqual(result.output.rawValue[0, 1, 0, 0], 4, accuracy: 1e-5)
+    XCTAssertEqual(result.state.rawValue[0, 0, 0, 0], 4, accuracy: 1e-5)
+    XCTAssertEqual(result.state.rawValue[0, 1, 0, 0], 6, accuracy: 1e-5)
+  }
+
   func testRMSNormGatedModel() throws {
     let graph = DynamicGraph()
     let input = graph.variable(Tensor<Float32>([1.0, -1.0], .CPU, .NC(1, 2)))
@@ -909,6 +1000,10 @@ final class ModelTests: XCTestCase {
     ("testSoftmaxModel", testSoftmaxModel),
     ("testGumbelArgmaxModel", testGumbelArgmaxModel),
     ("testLeakyReLUModel", testLeakyReLUModel),
+    ("testTanhSquaredReLU", testTanhSquaredReLU),
+    ("testRMSNormAfterGate", testRMSNormAfterGate),
+    ("testHyperConnectionReadNormed", testHyperConnectionReadNormed),
+    ("testGatedDeltaProduct", testGatedDeltaProduct),
     ("testRMSNormGatedModel", testRMSNormGatedModel),
     ("testModelDebug", testModelDebug),
     ("testModelScaledDotProductAttention", testModelScaledDotProductAttention),

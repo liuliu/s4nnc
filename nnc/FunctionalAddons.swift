@@ -239,6 +239,18 @@ extension Functional {
     return T(outputs[0])
   }
 
+  /// Square the positive part of `softCap * tanh(x / softCap)`.
+  public static func tanhSquaredReLU<T: DynamicGraph.TensorGroup>(
+    _ input: T, softCap: Float = 1, streamContext: StreamContext? = nil
+  ) -> T {
+    var params = CmdParamsFactory.factory.newParams()
+    params.tanh_squared_relu.soft_cap = softCap
+    let cmd = ccv_nnc_cmd(CCV_NNC_TANH_SQUARED_RELU_FORWARD, nil, params, 0)
+    let outputs = exec(
+      cmd: cmd, hint: ccv_nnc_no_hint, inputs: input, outputSize: 1, streamContext: streamContext)
+    return T(outputs[0])
+  }
+
   /// Swish activation
   public static func swish<T: DynamicGraph.TensorGroup>(
     _ one: T, beta: Float = 1, streamContext: StreamContext? = nil
